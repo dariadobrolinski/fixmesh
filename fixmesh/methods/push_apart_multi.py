@@ -62,7 +62,8 @@ import trimesh
 from .cut import _compute_median_edge_length, cut_repair
 from .push_apart import (_cap, _flip_squashed, _min_angles, _open_gaps,
                          _output_path, _outward_sign, _report_triangles,
-                         _spread, _vertex_adjacency, _vertex_normals)
+                         _spread, _undo_around, _vertex_adjacency,
+                         _vertex_normals)
 
 
 # Works out which surface sits inside which. A surface counts as inside

@@ -206,6 +206,25 @@ class GuardSelfTests(unittest.TestCase):
             self.assertEqual(len(PM._detect(np.asarray(result.vertices),
                                             np.asarray(result.faces))), 0)
 
+    def test_guard_undo_path_runs(self):
+        # Make the guard see a "new" self-crossing in the first rounds, so
+        # the undo branch really runs (it never does on healthy spheres).
+        from unittest import mock
+        calls = {"n": 0}
+
+        def fake(pairs, faces, labels, is_fixed, allowed):
+            calls["n"] += 1
+            return (np.array([[0, 1]]) if calls["n"] in (2, 4)
+                    else np.zeros((0, 2), dtype=np.int64))
+
+        meshes = [_sphere(1.0), _sphere(1.0, (1.9, 0, 0))]
+        with mock.patch.object(PM, "_new_self_pairs", side_effect=fake):
+            results = PM.push_apart_multi_repair(
+                meshes, step=0.02, max_displacement=0.3, flip_squashed=False,
+                guard_self=True, max_iters=8)
+        self.assertEqual(len(results), 2)
+        self.assertGreaterEqual(calls["n"], 4)
+
     def test_guard_leaves_input_self_crossings_alone(self):
         # A surface that already crosses itself isn't the guard's business.
         cube = trimesh.creation.box(extents=(1, 1, 1))
