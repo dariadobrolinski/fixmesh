@@ -1,8 +1,10 @@
-"""Repair crossings between several surfaces by pushing them apart.
+"""Repair crossings in one or several surfaces by pushing them apart.
 
-push_apart fixes one surface that crosses itself. Head models are several
-surfaces (white matter, gray matter, CSF...) that also cross each other, and
-they have to stay separate files because each one is a different tissue.
+This is the one push_apart implementation. Give it a single surface and it
+fixes the places where that surface crosses itself; give it several and it
+also fixes where they cross each other. Head models are several surfaces
+(white matter, gray matter, CSF...) that cross each other, and they have to
+stay separate files because each one is a different tissue.
 
 The surfaces are stacked into one mesh only so one crossing check covers
 every pair; no edge joins them, so a push never spreads from one to another.
@@ -15,7 +17,7 @@ makes it worse. So which surface sits inside which is worked out first, and:
     one surface inside the other: inner goes inward, outer goes outward
 
 When the crossing count stops improving, the push is not given up: it goes back
-to the best state and carries on with a smaller step (by default a quarter of
+to the best state and carries on with a smaller step (by default half of
 the last one, down to `min_step`). Near the end the overlaps are far thinner
 than a step, so a big step clears some crossings and re-creates others, and
 the count seesaws; smaller steps let it settle.
@@ -29,9 +31,14 @@ the overlap.
 
 No faces are removed or added, so every surface keeps its own triangles.
 Crossings that can't be separated within the movement limit are left in place
-and reported; cut_repair isn't used because it works on a single surface.
+and reported. With one surface only, they can optionally be handed to
+cut_repair (cut_leftovers), and walls that rest right against each other can
+be opened up a little (clearance); both work on a single surface, so they are
+not available for several.
 """
 import argparse
+import contextlib
+import io
 import os
 import time
 
@@ -40,10 +47,10 @@ import open3d as o3d
 import pymesh
 import trimesh
 
-from .cut import _compute_median_edge_length
-from .push_apart import (_cap, _flip_squashed, _min_angles, _outward_sign,
-                         _report_triangles, _spread, _vertex_adjacency,
-                         _vertex_normals)
+from .cut import _compute_median_edge_length, cut_repair
+from .push_apart import (_cap, _flip_squashed, _min_angles, _open_gaps,
+                         _output_path, _outward_sign, _report_triangles,
+                         _spread, _vertex_adjacency, _vertex_normals)
 
 
 # Works out which surface sits inside which. A surface counts as inside
@@ -110,13 +117,15 @@ def push_apart_multi_repair(meshes, names=None, step=0.2, rings=3,
                             smoothing_iterations=3, max_displacement=3.0,
                             max_iters=300, patience=15, flip_squashed=True,
                             squashed_angle=2.0, units="mm", verbose=False,
-                            output_paths=None, step_decay=0.25,
+                            output_paths=None, step_decay=0.5,
                             min_step=0.005, polish=True, polish_step=0.01,
-                            polish_patience=60):
+                            polish_patience=60, cut_leftovers=True,
+                            smooth_patches=False, clearance=0):
     """Push surfaces apart until they no longer cross each other or themselves.
 
     Args:
-        meshes (list of pymesh.Mesh): Surfaces to repair, in any order.
+        meshes (list of pymesh.Mesh): One or more surfaces to repair, in any
+            order.
         names (list of str): Names for the log. Default: surface 0, 1, ...
         step (float): How far crossing vertices move per iteration, in mm
             (or median edge lengths, see `units`).
@@ -156,15 +165,22 @@ def push_apart_multi_repair(meshes, names=None, step=0.2, rings=3,
             in other units.
         verbose (bool): Also print a line for every push round.
         output_paths (list of str): If given, one path per surface to save to.
+        cut_leftovers (bool): One surface only: run cut_repair on any
+            crossings left after pushing. Ignored for several surfaces.
+        smooth_patches (bool): Make cut_repair's patches finer and smooth them
+            into the surrounding surface (see push_apart_repair).
+        clearance (float): One surface only: smallest gap left between facing
+            walls once they no longer cross, in `units`. 0 skips this phase.
 
     Returns:
         list of trimesh.Trimesh: The repaired surfaces, in the input order.
     """
     if units not in ("edge", "mm"):
         raise ValueError(f'units must be "edge" or "mm", not {units!r}')
-    if len(meshes) < 2:
-        raise ValueError("Expected at least two surfaces; use "
-                         "push_apart_repair for a single one.")
+    if len(meshes) < 1:
+        raise ValueError("Expected at least one surface.")
+    if len(meshes) > 1 and clearance > 0:
+        raise ValueError("clearance works on a single surface only.")
     names = names or [f"surface {k}" for k in range(len(meshes))]
     cleaned = [pymesh.remove_duplicated_vertices(mesh)[0] for mesh in meshes]
     surfaces = [(np.asarray(mesh.vertices, dtype=float),
@@ -267,6 +283,32 @@ def push_apart_multi_repair(meshes, names=None, step=0.2, rings=3,
     if verbose:
         _report_triangles("Push check", original, repaired, faces)
 
+    if len(surfaces) == 1:
+        # Single surface: whatever is left can be cut, and walls can be
+        # opened up. Both change the mesh, so `labels` and `starts` follow.
+        if best and cut_leftovers:
+            print("Cutting remaining intersections...", flush=True)
+            cut_options = (dict(fairing="smoothing", refine_patches=True)
+                           if smooth_patches else dict(fairing="none"))
+            current = pymesh.form_mesh(repaired, faces)
+            if verbose:
+                cut = cut_repair(current, **cut_options)
+            else:
+                with contextlib.redirect_stdout(io.StringIO()) as cut_log:
+                    cut = cut_repair(current, **cut_options)
+                if "Reached max_passes" in cut_log.getvalue():
+                    print("  Warning: cut_repair ran out of passes with "
+                          "crossings remaining.", flush=True)
+            repaired = np.asarray(cut.vertices, dtype=float)
+            faces = np.asarray(cut.faces, dtype=np.int64)
+        if clearance > 0:
+            print("Opening gaps...", flush=True)
+            repaired = _open_gaps(repaired, faces, clearance * scale,
+                                  step * scale, rings, smoothing_iterations,
+                                  limit, max_iters, patience, verbose)
+        labels = np.zeros(len(faces), dtype=np.int64)
+        starts = np.array([0, len(repaired)])
+
     if flip_squashed:
         faces = faces.copy()
         squashed = int((_min_angles(repaired, faces) < squashed_angle).sum())
@@ -294,14 +336,17 @@ def push_apart_multi_repair(meshes, names=None, step=0.2, rings=3,
 # and saves each one to its own file. Run `push_apart_multi -h` for options.
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        prog="push_apart_multi",
-        description="Fix crossings between surfaces by pushing them apart.")
+        prog="push_apart",
+        description="Fix crossings in one surface, or between several "
+                    "surfaces, by pushing them apart.")
     parser.add_argument("inputs", nargs="+",
-                        help="Two or more surfaces (.stl, .ply, .obj, ...), "
+                        help="One or more surfaces (.stl, .ply, .obj, ...), "
                              "in any order.")
-    parser.add_argument("-o", "--output-dir", required=True,
-                        help="Folder to save into, as push_apart_<input "
-                             "name>.")
+    parser.add_argument("-o", "--output", "--output-dir", dest="output",
+                        help="Where to save, as push_apart_<input name>: a "
+                             "folder (needed for several surfaces), or for "
+                             "one surface also a file name. Default: next "
+                             "to each input.")
     parser.add_argument("-s", "--step", type=float, default=0.2,
                         help="How far crossing points move per round, in mm "
                              "(default 0.2).")
@@ -311,6 +356,16 @@ def main(argv=None):
     parser.add_argument("-e", "--edge-units", action="store_true",
                         help="Measure --step and --limit in triangle sides "
                              "instead of mm (for meshes not in mm).")
+    parser.add_argument("-g", "--gaps", type=float, nargs="?", const=0.25,
+                        default=0, metavar="MM",
+                        help="One surface only: leave at least MM between "
+                             "walls that touch (default 0.25 if no number).")
+    parser.add_argument("--no-cut", action="store_true",
+                        help="One surface only: don't cut the crossings left "
+                             "after pushing.")
+    parser.add_argument("--smooth", action="store_true",
+                        help="Make the cut patches finer and smooth them "
+                             "into the surrounding surface.")
     parser.add_argument("--no-flip", action="store_true",
                         help="Don't flip the edges of squashed triangles at "
                              "the end.")
@@ -321,10 +376,10 @@ def main(argv=None):
     parser.add_argument("--no-step-down", action="store_true",
                         help="Don't switch to a smaller step when the "
                              "crossing count stalls; just stop.")
-    parser.add_argument("--step-decay", type=float, default=0.25,
+    parser.add_argument("--step-decay", type=float, default=0.5,
                         metavar="FACTOR",
                         help="What the step is multiplied by each time the "
-                             "count stalls (default 0.25).")
+                             "count stalls (default 0.5).")
     parser.add_argument("--min-step", type=float, default=0.005,
                         help="The step never goes below this, in the same "
                              "units as --step (default 0.005).")
@@ -340,8 +395,6 @@ def main(argv=None):
                              "summaries.")
     args = parser.parse_args(argv)
 
-    if len(args.inputs) < 2:
-        parser.error("give at least two surfaces; use push_apart for one")
     for path in args.inputs:
         if not os.path.isfile(path):
             parser.error(f"input file not found: {path}")
@@ -349,7 +402,16 @@ def main(argv=None):
     if len(set(base_names)) < len(base_names):
         parser.error("inputs need different file names, or they would "
                      "overwrite each other in the output folder")
-    os.makedirs(args.output_dir, exist_ok=True)
+    if len(args.inputs) == 1:
+        output_paths = [_output_path(args.inputs[0], args.output)]
+    elif args.output is None:
+        output_paths = [os.path.join(os.path.dirname(path),
+                                     "push_apart_" + os.path.basename(path))
+                        for path in args.inputs]
+    else:
+        os.makedirs(args.output, exist_ok=True)
+        output_paths = [os.path.join(args.output, "push_apart_" + name)
+                        for name in base_names]
     push_apart_multi_repair(
         [pymesh.load_mesh(path) for path in args.inputs],
         names=[os.path.splitext(name)[0] for name in base_names],
@@ -359,9 +421,10 @@ def main(argv=None):
         polish_step=args.polish_step,
         flip_squashed=not args.no_flip, squashed_angle=args.squashed_angle,
         units="edge" if args.edge_units else "mm", verbose=args.verbose,
-        output_paths=[os.path.join(args.output_dir, "push_apart_" + name)
-                      for name in base_names])
-    print(f"Saved to {args.output_dir}")
+        cut_leftovers=not args.no_cut, smooth_patches=args.smooth,
+        clearance=args.gaps, output_paths=output_paths)
+    for path in output_paths:
+        print(f"Saved {path}")
     print("Finished!")
 
 

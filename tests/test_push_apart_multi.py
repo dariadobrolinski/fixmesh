@@ -113,9 +113,28 @@ class RepairTests(unittest.TestCase):
             moved = np.linalg.norm(result.vertices - mesh.vertices, axis=1)
             self.assertLessEqual(moved.max(), 0.1 + 1e-9)
 
-    def test_one_surface_is_refused(self):
+    def test_no_surfaces_is_refused(self):
         with self.assertRaises(ValueError):
-            PM.push_apart_multi_repair([_sphere(1.0)])
+            PM.push_apart_multi_repair([])
+
+    def test_clearance_needs_one_surface(self):
+        with self.assertRaises(ValueError):
+            PM.push_apart_multi_repair([_sphere(1.0), _sphere(2.0)],
+                                       clearance=0.1)
+
+    def test_one_surface_works_and_keeps_its_faces(self):
+        mesh = _sphere(1.0)
+        (result,) = PM.push_apart_multi_repair([mesh], cut_leftovers=False)
+        self.assertTrue(np.array_equal(mesh.faces, result.faces))
+        self.assertEqual(len(PM._detect(np.asarray(result.vertices),
+                                        np.asarray(result.faces))), 0)
+
+    def test_single_command_saves_next_to_input(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "a.ply"
+            pymesh.save_mesh(str(path), _sphere(1.0))
+            PM.main([str(path)])
+            self.assertTrue((Path(folder) / "push_apart_a.ply").exists())
 
     def test_command_saves_one_file_per_surface(self):
         with tempfile.TemporaryDirectory() as folder:

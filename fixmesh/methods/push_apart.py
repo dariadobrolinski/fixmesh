@@ -12,6 +12,9 @@ Walls that no longer cross can still rest right against each other, which
 looks merged in a viewer. An optional second phase (off by default) keeps
 nudging facing walls apart until there is at least `clearance` between them.
 
+(The push loop itself now lives in push_apart_multi, which handles one
+surface or several; this module keeps the helpers it uses.)
+
 Whatever can't be separated within the movement limit is handed to
 cut_repair, so it only has to cut a small remainder. Its patches are left
 as PyMeshFix makes them unless smooth_patches is on.
@@ -357,165 +360,39 @@ def _open_gaps(vertices, faces, clearance, step, rings, smoothing_iterations,
     return original + best_displacement
 
 
-# The main function: sets things up, pushes crossing walls apart round by
-# round until nothing crosses (or it gets stuck), cuts whatever is left,
-# and returns the repaired mesh.
+# The main function. The push itself lives in push_apart_multi (one surface is
+# just the case of a single input there); this keeps the old single-mesh call.
 def push_apart_repair(mesh, step=0.2, rings=3, smoothing_iterations=3,
                       max_displacement=3.0, max_iters=300, patience=15,
                       clearance=0, cut_leftovers=True, smooth_patches=False,
                       flip_squashed=True, squashed_angle=2.0,
-                      units="mm", verbose=False, output_path=None):
+                      units="mm", verbose=False, output_path=None,
+                      **options):
     """Push crossing walls apart until the mesh no longer self-intersects.
+
+    Takes the same settings as push_apart_multi_repair (see there for what
+    each one does), including the step-down when the crossing count stalls;
+    extra keyword arguments such as `step_decay` are passed on to it.
 
     Args:
         mesh (pymesh.Mesh): Mesh to repair.
-        step (float): How far crossing vertices move per iteration, in mm
-            (or median edge lengths, see `units`).
-        rings (int): How many rings of neighbors share the movement, so the
-            surface bends smoothly instead of denting.
-        smoothing_iterations (int): How evenly the movement is spread over
-            those rings each iteration.
-        max_displacement (float): Furthest any vertex may move in total, in
-            mm (or median edge lengths). On the brain meshes 3 mm left the
-            fewest crossings for cut_repair; lower limits barely changed the
-            average move but left more to cut.
-        max_iters (int): Maximum push iterations.
-        patience (int): Stop pushing after this many iterations without a
-            new lowest crossing count.
         clearance (float): Smallest gap left between facing walls once they
-            no longer cross, in mm (or median edge lengths), so touching gyri don't
-            look merged. 0 (the default) skips this phase.
+            no longer cross. 0 (the default) skips this phase.
         cut_leftovers (bool): Run cut_repair on any crossings left after
             pushing.
-        smooth_patches (bool): Make cut_repair's patches finer and smooth
-            them into the surrounding surface. Off (the default) leaves
-            PyMeshFix's flat, coarse patches, which look sharp. Until
-            cut_repair's patch detection is fixed, turning this on also
-            flattens large areas outside the patches after pushing.
-        flip_squashed (bool): Last step: flip the edges of squashed
-            triangles so TetGen accepts the surface. Nothing moves; a flip
-            that makes faces cross is undone.
-        squashed_angle (float): A triangle with a corner smaller than this
-            many degrees counts as squashed.
-        units (str): "mm" (the default) measures `step`,
-            `max_displacement` and `clearance` in the mesh's own units, which
-            is mm for brain surfaces; "edge" measures them in median edge
-            lengths, for meshes in other units.
-        verbose (bool): Also print a line for every push round, gap round
-            and cut_repair pass, instead of just the summaries.
         output_path (str): If given, the result is also saved there.
 
     Returns:
         trimesh.Trimesh: The repaired mesh.
     """
-    if units not in ("edge", "mm"):
-        raise ValueError(f'units must be "edge" or "mm", not {units!r}')
-    mesh, _ = pymesh.remove_duplicated_vertices(mesh)
-    original = np.asarray(mesh.vertices, dtype=float)
-    faces = np.asarray(mesh.faces, dtype=np.int64)
-    edge = _compute_median_edge_length(mesh)
-    scale = edge if units == "edge" else 1.0
-    adjacency = _vertex_adjacency(faces, len(original))
-    degree = np.maximum(np.asarray(adjacency.sum(axis=1)).ravel(), 1)
-    sign = _outward_sign(original, faces)
-    limit = max_displacement * scale
-    print("Starting push...", flush=True)
-    if verbose:
-        print(f"Median edge {edge:.3f}; step {step * scale:.3f}, limit "
-              f"{limit:.3f}, clearance {clearance * scale:.3f} (mesh units)",
-              flush=True)
-    start = time.time()
-
-    displacement = np.zeros_like(original)
-    best, best_displacement, stale = None, displacement.copy(), 0
-    ever_crossing = np.zeros(len(original), dtype=bool)
-    new_total = 0
-    for iteration in range(1, max_iters + 1):
-        vertices = original + displacement
-        pairs = pymesh.detect_self_intersection(pymesh.form_mesh(vertices, faces))
-        fresh = (_new_crossings(pairs, faces, ever_crossing, adjacency)
-                 if iteration > 1 else [])
-        # New crossings are simply pushed apart next round like any other.
-        new_total += len(fresh)
-        remaining = len(pairs)
-        crossing = np.zeros(len(original), dtype=bool)
-        crossing[np.unique(faces[np.asarray(pairs).ravel()])] = True
-        ever_crossing |= crossing
-        if best is None or remaining < best:
-            best, best_displacement, stale = remaining, displacement.copy(), 0
-        else:
-            stale += 1
-        if iteration == 1:
-            initial = remaining
-        if verbose:
-            moved = np.linalg.norm(displacement, axis=1)
-            print(f"Push {iteration}: {remaining:,} crossings ({len(fresh):,} "
-                  f"new), {int(np.count_nonzero(moved > 1e-9)):,} vertices "
-                  f"moved (max {moved.max():.3f})", flush=True)
-        if remaining == 0 or stale >= patience:
-            break
-
-        normals = _vertex_normals(vertices, faces) * sign[:, None]
-        displacement[crossing] -= step * scale * normals[crossing]
-        # This re-spreads the whole running total, not just this round's
-        # push. That makes some cleared spots cross again for a round, but it
-        # keeps the surface smooth around spots stuck at the limit; spreading
-        # only the new push left ~3x more crossings for cut_repair.
-        displacement = _spread(displacement, crossing, adjacency, degree,
-                               rings, smoothing_iterations)
-        displacement = _cap(displacement, limit)
-
-    current = pymesh.form_mesh(original + best_displacement, faces)
-    if verbose:
-        moved = np.linalg.norm(best_displacement, axis=1)
-        print(f"Pushing done in {time.time() - start:.1f}s ({iteration} "
-              f"rounds): {initial:,} crossings -> {best:,} left, "
-              f"{int(np.count_nonzero(moved > 1e-9)):,} vertices moved, mean "
-              f"move {moved[moved > 1e-9].mean() if moved.any() else 0:.3f}, "
-              f"max {moved.max():.3f}; {new_total:,} new crossings appeared; "
-              f"no faces removed.",
-              flush=True)
-        _report_triangles("Push check", original, original + best_displacement,
-                          faces)
-
-    if best and cut_leftovers:
-        print("Cutting remaining intersections...", flush=True)
-        cut_options = (dict(fairing="smoothing", refine_patches=True)
-                       if smooth_patches else dict(fairing="none"))
-        if verbose:
-            result = cut_repair(current, **cut_options)
-        else:
-            with contextlib.redirect_stdout(io.StringIO()) as cut_log:
-                result = cut_repair(current, **cut_options)
-            if "Reached max_passes" in cut_log.getvalue():
-                print("  Warning: cut_repair ran out of passes with "
-                      "crossings remaining.", flush=True)
-    else:
-        result = trimesh.Trimesh(np.asarray(current.vertices),
-                                 np.asarray(current.faces), process=False)
-
-    if clearance > 0:
-        print("Opening gaps...", flush=True)
-        vertices = _open_gaps(
-            np.asarray(result.vertices, dtype=float),
-            np.asarray(result.faces, dtype=np.int64),
-            clearance * scale, step * scale, rings, smoothing_iterations,
-            limit, max_iters, patience, verbose)
-        result = trimesh.Trimesh(vertices, np.asarray(result.faces),
-                                 process=False)
-    if flip_squashed:
-        vertices = np.asarray(result.vertices, dtype=float)
-        faces = np.asarray(result.faces, dtype=np.int64).copy()
-        squashed = int((_min_angles(vertices, faces) < squashed_angle).sum())
-        flipped, undone = _flip_squashed(vertices, faces, squashed_angle)
-        left = int((_min_angles(vertices, faces) < squashed_angle).sum())
-        print(f"Flipped {flipped:,} edges ({undone} put back because faces "
-              f"crossed): {squashed:,} -> {left:,} triangles with a corner "
-              f"under {squashed_angle:g} degrees.", flush=True)
-        result = trimesh.Trimesh(vertices, faces, process=False)
-    if output_path:
-        result.export(output_path)
-    return result
+    from .push_apart_multi import push_apart_multi_repair
+    return push_apart_multi_repair(
+        [mesh], step=step, rings=rings, smoothing_iterations=smoothing_iterations,
+        max_displacement=max_displacement, max_iters=max_iters,
+        patience=patience, clearance=clearance, cut_leftovers=cut_leftovers,
+        smooth_patches=smooth_patches, flip_squashed=flip_squashed,
+        squashed_angle=squashed_angle, units=units, verbose=verbose,
+        output_paths=[output_path] if output_path else None, **options)[0]
 
 
 def _output_path(input_path, output):
@@ -533,64 +410,11 @@ def _output_path(input_path, output):
     return output
 
 
-# The `push_apart` terminal command: reads a mesh, repairs it and saves it.
-# Run `push_apart -h` to see all options.
+# The `push_apart` terminal command is the unified one in push_apart_multi:
+# it takes one surface or several. Run `push_apart -h` to see all options.
 def main(argv=None):
-    parser = argparse.ArgumentParser(
-        prog="push_apart",
-        description="Fix self-intersections by pushing crossing walls apart.")
-    parser.add_argument("input", help="Mesh to repair (.stl, .ply, .obj, ...).")
-    parser.add_argument(
-        "output", nargs="?",
-        help="Where to save: a file name, or a folder (saved there as "
-             "push_apart_<input name>). Default: next to the input, as "
-             "push_apart_<input name>.")
-    parser.add_argument("-s", "--step", type=float, default=0.2,
-                        help="How far crossing points move per round, in mm "
-                             "(default 0.2).")
-    parser.add_argument("-l", "--limit", type=float, default=3.0,
-                        help="Furthest any point may move in total, in mm "
-                             "(default 3).")
-    parser.add_argument("-g", "--gaps", type=float, nargs="?", const=0.25,
-                        default=0, metavar="MM",
-                        help="Turn on the gap step: leave at least MM between "
-                             "walls that touch (default 0.25 if no number).")
-    parser.add_argument("-e", "--edge-units", action="store_true",
-                        help="Measure --step, --limit and --gaps in triangle "
-                             "sides instead of mm (for meshes not in mm).")
-    parser.add_argument("--no-cut", action="store_true",
-                        help="Don't cut the crossings left after pushing.")
-    parser.add_argument("--smooth", action="store_true",
-                        help="Make the cut patches finer and smooth them "
-                             "into the surrounding surface.")
-    parser.add_argument("--no-flip", action="store_true",
-                        help="Don't flip the edges of squashed triangles at "
-                             "the end.")
-    parser.add_argument("--squashed-angle", type=float, default=2.0,
-                        metavar="DEG",
-                        help="Triangles with a corner under DEG degrees get "
-                             "flipped (default 2).")
-    parser.add_argument("-v", "--verbose", action="store_true",
-                        help="Print a line for every round, not just the "
-                             "summaries.")
-    args = parser.parse_args(argv)
-
-    if not os.path.isfile(args.input):
-        parser.error(f"input file not found: {args.input}")
-    output_path = _output_path(args.input, args.output)
-    result = push_apart_repair(
-        pymesh.load_mesh(args.input), step=args.step,
-        max_displacement=args.limit, clearance=args.gaps,
-        cut_leftovers=not args.no_cut, smooth_patches=args.smooth,
-        flip_squashed=not args.no_flip, squashed_angle=args.squashed_angle,
-        units="edge" if args.edge_units else "mm",
-        verbose=args.verbose,
-        output_path=output_path)
-    remaining = len(pymesh.detect_self_intersection(
-        pymesh.form_mesh(np.asarray(result.vertices), np.asarray(result.faces))))
-    print(f"Saved {output_path}")
-    print(f"Self-intersections left: {remaining:,}")
-    print("Finished!")
+    from .push_apart_multi import main as unified_main
+    return unified_main(argv)
 
 
 if __name__ == '__main__':

@@ -35,13 +35,19 @@ Then:
 
 ```bash
 push_apart brain.stl                    # saves push_apart_brain.stl next to it
-push_apart brain.stl results/           # saves results/push_apart_brain.stl
-push_apart brain.stl results/fixed.stl  # saves exactly there
+push_apart brain.stl -o results/        # saves results/push_apart_brain.stl
+push_apart brain.stl -o results/fixed.stl  # one surface only: saves exactly there
+push_apart gm.stl wm.stl -o results/    # several surfaces: fixes crossings between them too
 push_apart brain.stl -l 2 -s 0.1        # 2 mm limit, 0.1 mm step
 push_apart brain.stl -g                 # also leave a 0.25 mm gap between touching walls
-push_apart brain.stl -u                 # undo pushes that cross somewhere new
+push_apart brain.stl --no-cut           # don't cut crossings that are left over
 push_apart -h                           # all options
 ```
+
+One command handles one surface or several. When the crossing count stalls,
+the step is halved (down to `--min-step`) from the best state so far, then a
+last smoothing-free stage clears what is left; `--no-step-down` turns this off.
+`-g` and cutting leftovers work on a single surface only.
 
 ## Documentation
 See https://kenichi-maeda.github.io/fixmesh/.
