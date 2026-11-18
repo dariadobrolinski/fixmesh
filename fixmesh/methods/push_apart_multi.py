@@ -29,6 +29,18 @@ that. So the last stage switches the smoothing off. Only the vertices on the
 few crossings that are left move, and they keep moving until they have cleared
 the overlap.
 
+Some surfaces can be frozen (`fixed`): they take part in the crossing check
+but never move, so only the others give way. Use this when one surface is the
+reference (an official scan) and must come out exactly as it went in. Frozen
+surfaces are not saved, since they are unchanged. Crossings between two frozen
+surfaces can't be repaired and are only reported.
+
+A push can also break a surface that was clean, by squeezing a thin fold into
+its neighbour. With `guard_self` on, any self-crossing that wasn't in the input
+is undone around the spot (and the push is tried again with the next, smaller
+step), so the surfaces that move stay free of self-crossings. Crossings the
+guard blocks stay between the surfaces and show up in the final count.
+
 No faces are removed or added, so every surface keeps its own triangles.
 Crossings that can't be separated within the movement limit are left in place
 and reported. With one surface only, they can optionally be handed to
@@ -111,6 +123,27 @@ def _detect(vertices, faces):
         pymesh.form_mesh(vertices, faces))).reshape(-1, 2)
 
 
+# Takes out the crossings between two frozen surfaces: nothing can move to
+# clear them. Returns the rest and how many were taken out.
+def _split_frozen(pairs, labels, is_fixed):
+    if len(pairs) == 0 or not is_fixed.any():
+        return pairs, 0
+    both = is_fixed[labels[pairs[:, 0]]] & is_fixed[labels[pairs[:, 1]]]
+    return pairs[~both], int(both.sum())
+
+
+# Self-crossings of surfaces that can move, other than those already there in
+# the input (`allowed`: points on or next to the input's own crossings).
+def _new_self_pairs(pairs, faces, labels, is_fixed, allowed):
+    mine = ((labels[pairs[:, 0]] == labels[pairs[:, 1]])
+            & ~is_fixed[labels[pairs[:, 0]]])
+    pairs = pairs[mine]
+    if len(pairs) == 0:
+        return pairs
+    near_face = allowed[faces].any(axis=1)
+    return pairs[~(near_face[pairs[:, 0]] & near_face[pairs[:, 1]])]
+
+
 # The main function: sets things up, pushes crossing walls apart round by
 # round until nothing crosses (or it gets stuck), and returns the surfaces.
 def push_apart_multi_repair(meshes, names=None, step=0.2, rings=3,
@@ -120,7 +153,8 @@ def push_apart_multi_repair(meshes, names=None, step=0.2, rings=3,
                             output_paths=None, step_decay=0.5,
                             min_step=0.005, polish=True, polish_step=0.01,
                             polish_patience=60, cut_leftovers=True,
-                            smooth_patches=False, clearance=0):
+                            smooth_patches=False, clearance=0, fixed=None,
+                            guard_self=False):
     """Push surfaces apart until they no longer cross each other or themselves.
 
     Args:
@@ -171,6 +205,10 @@ def push_apart_multi_repair(meshes, names=None, step=0.2, rings=3,
             into the surrounding surface (see push_apart_repair).
         clearance (float): One surface only: smallest gap left between facing
             walls once they no longer cross, in `units`. 0 skips this phase.
+        fixed (list of int): Indices (into `meshes`) of surfaces to freeze:
+            they never move, and are returned as they came in.
+        guard_self (bool): Undo any push that makes a moving surface cross
+            itself where the input didn't (see the module description).
 
     Returns:
         list of trimesh.Trimesh: The repaired surfaces, in the input order.
@@ -181,6 +219,11 @@ def push_apart_multi_repair(meshes, names=None, step=0.2, rings=3,
         raise ValueError("Expected at least one surface.")
     if len(meshes) > 1 and clearance > 0:
         raise ValueError("clearance works on a single surface only.")
+    is_fixed = np.zeros(len(meshes), dtype=bool)
+    if fixed is not None and len(fixed):
+        is_fixed[list(fixed)] = True
+    if is_fixed.all():
+        raise ValueError("All surfaces are frozen, so nothing can move.")
     names = names or [f"surface {k}" for k in range(len(meshes))]
     cleaned = [pymesh.remove_duplicated_vertices(mesh)[0] for mesh in meshes]
     surfaces = [(np.asarray(mesh.vertices, dtype=float),
@@ -191,6 +234,9 @@ def push_apart_multi_repair(meshes, names=None, step=0.2, rings=3,
         print(f"{names[i]} is inside {names[j]}", flush=True)
 
     original, faces, labels, starts = _stack(surfaces)
+    movable = ~is_fixed[np.repeat(np.arange(len(surfaces)), np.diff(starts))]
+    for k in np.nonzero(is_fixed)[0]:
+        print(f"{names[k]} is frozen", flush=True)
     edge = _compute_median_edge_length(pymesh.form_mesh(original, faces))
     scale = edge if units == "edge" else 1.0
     adjacency = _vertex_adjacency(faces, len(original))
@@ -209,9 +255,30 @@ def push_apart_multi_repair(meshes, names=None, step=0.2, rings=3,
     best, best_displacement, stale = None, base.copy(), 0
     current_step, steps_used = step, [step]
     smoothing_now, polished = smoothing_iterations, False
+    last_total, allowed, guarded = np.zeros_like(original), None, 0
     for iteration in range(1, max_iters + 1):
         vertices = original + base + displacement
-        pairs = _detect(vertices, faces)
+        pairs, frozen_count = _split_frozen(_detect(vertices, faces), labels,
+                                            is_fixed)
+        if guard_self:
+            if allowed is None:
+                # The input's own self-crossings (if any) are not ours to
+                # block; everything else that appears is.
+                allowed = np.zeros(len(original), dtype=bool)
+                own = pairs[labels[pairs[:, 0]] == labels[pairs[:, 1]]]
+                allowed[faces[own.ravel()].ravel()] = True
+                allowed |= (adjacency @ allowed.astype(float)) > 0
+            for _ in range(5):
+                new = _new_self_pairs(pairs, faces, labels, is_fixed, allowed)
+                if len(new) == 0:
+                    break
+                total = base + displacement
+                _undo_around(new, faces, adjacency, rings, total, last_total)
+                displacement = total - base
+                guarded += len(new)
+                vertices = original + base + displacement
+                pairs, frozen_count = _split_frozen(
+                    _detect(vertices, faces), labels, is_fixed)
         if best is None or len(pairs) < best:
             best, best_displacement, stale = (
                 len(pairs), base + displacement, 0)
@@ -220,6 +287,9 @@ def push_apart_multi_repair(meshes, names=None, step=0.2, rings=3,
         if iteration == 1:
             initial = _count_by_pair(pairs, labels, names)
             print(f"Crossings at the start: {initial or 'none'}", flush=True)
+            if frozen_count:
+                print(f"  ({frozen_count:,} more are between frozen surfaces "
+                      f"and are left as they are)", flush=True)
         if verbose:
             moved = np.linalg.norm(base + displacement, axis=1)
             print(f"Push {iteration}: {len(pairs):,} crossings "
@@ -234,6 +304,7 @@ def push_apart_multi_repair(meshes, names=None, step=0.2, rings=3,
                 current_step *= step_decay
                 steps_used.append(current_step)
                 base = best_displacement.copy()
+                last_total = best_displacement.copy()
                 displacement = np.zeros_like(original)
                 stale = -1  # the best state is counted again next round
                 print(f"Stalled at {best:,} crossings after round "
@@ -247,6 +318,7 @@ def push_apart_multi_repair(meshes, names=None, step=0.2, rings=3,
                 current_step = min(polish_step, current_step)
                 steps_used.append(current_step)
                 base = best_displacement.copy()
+                last_total = best_displacement.copy()
                 displacement = np.zeros_like(original)
                 stale = -1
                 print(f"Stalled at {best:,} crossings after round "
@@ -256,6 +328,9 @@ def push_apart_multi_repair(meshes, names=None, step=0.2, rings=3,
             break
 
         inward, outward = _push_directions(pairs, faces, labels, inside)
+        inward &= movable[:len(inward)]    # frozen surfaces never move
+        outward &= movable[:len(outward)]
+        last_total = base + displacement
         normals = _vertex_normals(vertices, faces) * sign[:, None]
         displacement[inward] -= current_step * scale * normals[inward]
         displacement[outward] += current_step * scale * normals[outward]
@@ -267,6 +342,11 @@ def push_apart_multi_repair(meshes, names=None, step=0.2, rings=3,
 
     repaired = original + best_displacement
     moved = np.linalg.norm(best_displacement, axis=1)
+    if moved[~movable].any():
+        raise RuntimeError("A frozen surface moved; this is a bug.")
+    if guard_self:
+        print(f"Self-crossing guard: {guarded:,} new self-crossings undone.",
+              flush=True)
     print(f"Pushing done in {time.time() - start:.1f}s ({iteration} rounds).",
           flush=True)
     if len(steps_used) > 1:
@@ -277,7 +357,8 @@ def push_apart_multi_repair(meshes, names=None, step=0.2, rings=3,
     for k, name in enumerate(names):
         mine = moved[starts[k]:starts[k + 1]]
         shifted = mine[mine > 1e-9]
-        print(f"  {name}: {len(shifted):,} of {len(mine):,} vertices moved, "
+        print(f"  {name}{' (frozen)' if is_fixed[k] else ''}: "
+              f"{len(shifted):,} of {len(mine):,} vertices moved, "
               f"mean {shifted.mean() if len(shifted) else 0:.3f}, "
               f"max {mine.max():.3f}", flush=True)
     if verbose:
@@ -311,15 +392,25 @@ def push_apart_multi_repair(meshes, names=None, step=0.2, rings=3,
 
     if flip_squashed:
         faces = faces.copy()
-        squashed = int((_min_angles(repaired, faces) < squashed_angle).sum())
+        before = faces.copy()
+        mine = ~is_fixed[labels]
+        squashed = int((_min_angles(repaired, faces)[mine]
+                        < squashed_angle).sum())
         flipped, undone = _flip_squashed(repaired, faces, squashed_angle)
-        left = int((_min_angles(repaired, faces) < squashed_angle).sum())
+        faces[~mine] = before[~mine]   # frozen surfaces keep their triangles
+        left = int((_min_angles(repaired, faces)[mine]
+                    < squashed_angle).sum())
         print(f"Flipped {flipped:,} edges ({undone} put back because faces "
               f"crossed): {squashed:,} -> {left:,} triangles with a corner "
               f"under {squashed_angle:g} degrees.", flush=True)
 
-    remaining = _count_by_pair(_detect(repaired, faces), labels, names)
+    final, frozen_left = _split_frozen(_detect(repaired, faces), labels,
+                                       is_fixed)
+    remaining = _count_by_pair(final, labels, names)
     print(f"Crossings left: {remaining or 'none'}", flush=True)
+    if frozen_left:
+        print(f"  (plus {frozen_left:,} between frozen surfaces, unchanged)",
+              flush=True)
 
     results = []
     for k in range(len(surfaces)):
@@ -366,6 +457,14 @@ def main(argv=None):
     parser.add_argument("--smooth", action="store_true",
                         help="Make the cut patches finer and smooth them "
                              "into the surrounding surface.")
+    parser.add_argument("-f", "--fixed", action="append", default=[],
+                        metavar="FILE",
+                        help="A surface to freeze: it is checked but never "
+                             "moves, and isn't saved (it is unchanged). Can "
+                             "be given several times.")
+    parser.add_argument("--guard-self", action="store_true",
+                        help="Undo any push that makes a moving surface "
+                             "cross itself where the input didn't.")
     parser.add_argument("--no-flip", action="store_true",
                         help="Don't flip the edges of squashed triangles at "
                              "the end.")
@@ -395,14 +494,16 @@ def main(argv=None):
                              "summaries.")
     args = parser.parse_args(argv)
 
-    for path in args.inputs:
+    every = args.inputs + args.fixed
+    for path in every:
         if not os.path.isfile(path):
             parser.error(f"input file not found: {path}")
-    base_names = [os.path.basename(path) for path in args.inputs]
+    base_names = [os.path.basename(path) for path in every]
     if len(set(base_names)) < len(base_names):
         parser.error("inputs need different file names, or they would "
                      "overwrite each other in the output folder")
-    if len(args.inputs) == 1:
+    movable_names = base_names[:len(args.inputs)]
+    if len(every) == 1:
         output_paths = [_output_path(args.inputs[0], args.output)]
     elif args.output is None:
         output_paths = [os.path.join(os.path.dirname(path),
@@ -411,9 +512,11 @@ def main(argv=None):
     else:
         os.makedirs(args.output, exist_ok=True)
         output_paths = [os.path.join(args.output, "push_apart_" + name)
-                        for name in base_names]
+                        for name in movable_names]
     push_apart_multi_repair(
-        [pymesh.load_mesh(path) for path in args.inputs],
+        [pymesh.load_mesh(path) for path in every],
+        fixed=list(range(len(args.inputs), len(every))),
+        guard_self=args.guard_self,
         names=[os.path.splitext(name)[0] for name in base_names],
         step=args.step, max_displacement=args.limit,
         step_decay=1.0 if args.no_step_down else args.step_decay,

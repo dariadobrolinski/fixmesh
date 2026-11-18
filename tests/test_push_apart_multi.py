@@ -149,6 +149,74 @@ class RepairTests(unittest.TestCase):
                 ["push_apart_a.ply", "push_apart_b.ply"])
 
 
+class FrozenSurfaceTests(unittest.TestCase):
+    def test_frozen_surface_comes_back_unchanged(self):
+        moving, frozen = _sphere(1.0), _sphere(1.0, (1.9, 0, 0))
+        results = PM.push_apart_multi_repair(
+            [moving, frozen], fixed=[1], step=0.02, max_displacement=0.3,
+            flip_squashed=False)
+        np.testing.assert_array_equal(results[1].vertices, frozen.vertices)
+        np.testing.assert_array_equal(results[1].faces, frozen.faces)
+        self.assertFalse(np.allclose(results[0].vertices, moving.vertices))
+        self.assertEqual(_crossings(results), 0)
+
+    def test_frozen_side_does_not_depend_on_input_order(self):
+        moving, frozen = _sphere(1.0), _sphere(1.0, (1.9, 0, 0))
+        results = PM.push_apart_multi_repair(
+            [frozen, moving], fixed=[0], step=0.02, max_displacement=0.3,
+            flip_squashed=False)
+        np.testing.assert_array_equal(results[0].vertices, frozen.vertices)
+        self.assertEqual(_crossings(results), 0)
+
+    def test_all_frozen_is_refused(self):
+        with self.assertRaises(ValueError):
+            PM.push_apart_multi_repair([_sphere(1.0), _sphere(2.0)],
+                                       fixed=[0, 1])
+
+    def test_crossings_between_frozen_surfaces_are_ignored(self):
+        # The two frozen spheres overlap each other and nothing can fix that;
+        # the loop must still finish, with the free sphere left alone.
+        frozen = [_sphere(1.0), _sphere(1.0, (1.5, 0, 0))]
+        free = _sphere(0.2, (10, 0, 0))
+        results = PM.push_apart_multi_repair(frozen + [free], fixed=[0, 1],
+                                             flip_squashed=False)
+        np.testing.assert_array_equal(results[2].vertices, free.vertices)
+
+    def test_command_saves_only_the_moving_surfaces(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            for name, mesh in (("a.ply", _sphere(1.0)),
+                               ("ref.ply", _sphere(1.0, (1.9, 0, 0)))):
+                pymesh.save_mesh(str(folder / name), mesh)
+            PM.main([str(folder / "a.ply"), "--fixed", str(folder / "ref.ply"),
+                     "-o", str(folder / "out"), "-s", "0.02", "-l", "0.3"])
+            self.assertEqual(
+                sorted(p.name for p in (folder / "out").iterdir()),
+                ["push_apart_a.ply"])
+
+
+class GuardSelfTests(unittest.TestCase):
+    def test_guard_keeps_a_clean_surface_clean(self):
+        meshes = [_sphere(1.0), _sphere(1.0, (1.9, 0, 0))]
+        results = PM.push_apart_multi_repair(
+            meshes, step=0.02, max_displacement=0.3, flip_squashed=False,
+            guard_self=True)
+        self.assertEqual(_crossings(results), 0)
+        for result in results:
+            self.assertEqual(len(PM._detect(np.asarray(result.vertices),
+                                            np.asarray(result.faces))), 0)
+
+    def test_guard_leaves_input_self_crossings_alone(self):
+        # A surface that already crosses itself isn't the guard's business.
+        cube = trimesh.creation.box(extents=(1, 1, 1))
+        moved = cube.copy()
+        moved.apply_translation((0.5, 0.5, 0.5))
+        both = trimesh.util.concatenate([cube, moved])
+        mesh = pymesh.form_mesh(both.vertices, both.faces)
+        PM.push_apart_multi_repair([mesh], guard_self=True, cut_leftovers=False,
+                                   flip_squashed=False, max_iters=3)
+
+
 class StepDownTests(unittest.TestCase):
     # Too little room, so the count stalls and the step-down kicks in.
     MESHES = staticmethod(lambda: [_sphere(1.0), _sphere(1.0, (1.0, 0, 0))])
