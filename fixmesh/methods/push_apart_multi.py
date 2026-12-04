@@ -41,15 +41,20 @@ is undone around the spot (and the push is tried again with the next, smaller
 step), so the surfaces that move stay free of self-crossings. Crossings the
 guard blocks stay between the surfaces and show up in the final count.
 
-No faces are removed or added, so every surface keeps its own triangles.
-Crossings that can't be separated within the movement limit are left in place
-and reported. With one surface only, they can optionally be handed to
-cut_repair (cut_leftovers), and walls that rest right against each other can
-be opened up a little (clearance); both work on a single surface, so they are
-not available for several.
+Pushing removes and adds no faces, so every surface keeps its own triangles.
+Crossings that can't be separated within the movement limit are left over.
+With several surfaces they are trimmed away at the end (trim_leftovers, see
+trim.py): where the inner surface of a nested pair still sticks out through
+the outer one, just that part is sliced off, near the crossings only. Cutting
+and patching (cut_repair) is not used for several surfaces, because it tears
+a surface that is joined across the hemispheres (white matter) in two. With
+one surface only, the leftovers can instead be handed to cut_repair
+(cut_leftovers), and walls that rest right against each other can be opened
+up a little (clearance). Whatever is still left is reported.
 """
 import argparse
 import contextlib
+import json
 import io
 import os
 import time
@@ -60,6 +65,7 @@ import pymesh
 import trimesh
 
 from .cut import _compute_median_edge_length, cut_repair
+from .trim import cover_inner_surface, trim_inner_surface, trim_neighbor
 from .push_apart import (_cap, _flip_squashed, _min_angles, _open_gaps,
                          _output_path, _outward_sign, _report_triangles,
                          _spread, _undo_around, _vertex_adjacency,
@@ -145,6 +151,92 @@ def _new_self_pairs(pairs, faces, labels, is_fixed, allowed):
     return pairs[~(near_face[pairs[:, 0]] & near_face[pairs[:, 1]])]
 
 
+# Rebuilds a surface that crosses itself as the outside of what it
+# encloses: where walls cross, the parts that end up inside are dropped.
+# Exact (CGAL), so it always ends with no self-crossings; it is the last
+# resort, after pushing and cutting, because it can fuse walls that touch.
+def _rebuild_outside(vertices, faces):
+    mesh = pymesh.form_mesh(vertices, faces)
+    hull = pymesh.compute_outer_hull(pymesh.resolve_self_intersection(mesh))
+    hull, _ = pymesh.remove_duplicated_vertices(hull)
+    return (np.asarray(hull.vertices, dtype=float),
+            np.asarray(hull.faces, dtype=np.int64))
+
+
+# The fallback for several surfaces, after the push. Each round:
+#   1. a moving surface that crosses itself is rebuilt (_rebuild_outside);
+#   2. every pair that still crosses is cleared with trim.py, outermost
+#      nested pairs first (so the white matter is trimmed against the gray
+#      matter as it ends up, not as it was):
+#        nested, inner can move:  trim the inner one where it sticks out
+#        nested, inner frozen:    grow the outer one over it (cover)
+#        side by side:            trim the smaller one where it lies inside
+#                                 the other (the bigger one if the smaller
+#                                 is frozen)
+# Whatever is left goes into the next round with boxes 1.5 times bigger.
+def _clear_leftovers(pieces, names, inside, is_fixed, scale, pad,
+                     max_tries=3):
+    volumes = [abs(trimesh.Trimesh(*piece, process=False).volume)
+               for piece in pieces]
+    depth = inside.sum(axis=1)      # how many surfaces each one sits inside
+    options = dict(link=3.0 * scale, gap=0.005 * scale,
+                   min_fragment_volume=200.0 * scale ** 3, verbose=True)
+    for attempt in range(max_tries):
+        vertices, faces, labels, _ = _stack(pieces)
+        pairs, _ = _split_frozen(_detect(vertices, faces), labels, is_fixed)
+        if len(pairs) == 0:
+            return pieces
+        crossing = {tuple(pair) for pair in np.unique(
+            np.sort(labels[pairs], axis=1), axis=0).tolist()}
+        print(f"  Round {attempt + 1}: {len(pairs):,} crossings "
+              f"{_count_by_pair(pairs, labels, names)}", flush=True)
+        for k in sorted(a for a, b in crossing if a == b):
+            if not is_fixed[k]:
+                print(f"  Rebuilding {names[k]} where it crosses itself",
+                      flush=True)
+                pieces[k] = _rebuild_outside(*pieces[k])
+        between = [(a, b) for a, b in crossing if a != b]
+        # Outermost first: the pair whose inner surface sits inside the
+        # fewest others.
+        between.sort(key=lambda pair: depth[list(pair)].min())
+        options["pad"] = pad * scale * 1.5 ** attempt
+        for a, b in between:
+            if inside[a, b] or inside[b, a]:
+                inner, outer = (a, b) if inside[a, b] else (b, a)
+                if not is_fixed[inner]:
+                    job = (inner, outer, trim_inner_surface, "trim")
+                else:
+                    job = (outer, inner, cover_inner_surface, "cover")
+            else:
+                small, big = (a, b) if volumes[a] <= volumes[b] else (b, a)
+                if is_fixed[small]:
+                    small, big = big, small
+                job = (small, big, trim_neighbor, "trim")
+            changed, other, method, verb = job
+            print(f"  {verb.capitalize()} {names[changed]} against "
+                  f"{names[other]}", flush=True)
+            try:
+                pieces[changed], _ = method(pieces[changed], pieces[other],
+                                            **options)
+            except (RuntimeError, ValueError) as error:
+                print(f"    Could not {verb}: {error}", flush=True)
+    return pieces
+
+
+# Prints how many crossings the push cleared and how many the fallback did.
+def _report_stats(stats):
+    start = sum(stats.get("start", {}).values())
+    pushed = sum(stats.get("after_push", {}).values())
+    left = sum(stats.get("final", {}).values())
+    if start:
+        by_push = 100 * (start - pushed) / start
+        print(f"Cleared by the push: {start - pushed:,} of {start:,} "
+              f"({by_push:.1f}%); by the fallback: {pushed - left:,} "
+              f"({100 * (pushed - left) / start:.1f}%); left: {left:,}",
+              flush=True)
+        stats["cleared_by_push_percent"] = round(by_push, 3)
+
+
 # The main function: sets things up, pushes crossing walls apart round by
 # round until nothing crosses (or it gets stuck), and returns the surfaces.
 def push_apart_multi_repair(meshes, names=None, step=0.2, rings=3,
@@ -155,7 +247,9 @@ def push_apart_multi_repair(meshes, names=None, step=0.2, rings=3,
                             min_step=0.005, polish=True, polish_step=0.01,
                             polish_patience=60, cut_leftovers=True,
                             smooth_patches=False, clearance=0, fixed=None,
-                            guard_self=False):
+                            guard_self=None, trim_leftovers=True,
+                            trim_pad=4.0, trim_tries=3, require_clean=True,
+                            stats=None):
     """Push surfaces apart until they no longer cross each other or themselves.
 
     Args:
@@ -210,6 +304,24 @@ def push_apart_multi_repair(meshes, names=None, step=0.2, rings=3,
             they never move, and are returned as they came in.
         guard_self (bool): Undo any push that makes a moving surface cross
             itself where the input didn't (see the module description).
+            Default: on for several surfaces, off for one.
+        trim_leftovers (bool): Several surfaces: at the end, slice off the
+            part of an inner surface that still sticks out through the
+            surface around it (see trim.py). Frozen surfaces are never
+            trimmed.
+        trim_pad (float): How far past the crossings the trim reaches, in
+            `units`. It has to be deeper than the part that sticks out.
+        trim_tries (int): How many rounds of trimming to try; each round
+            only works on what the last one left, with a pad 1.5 times
+            bigger.
+        require_clean (bool): If crossings are still left after the
+            fallback (trim, or cut for one surface), raise a RuntimeError
+            instead of returning. Files are then saved with .NOT_CLEAN in
+            their names so they can be looked at.
+        stats (dict): If given, filled with the crossing counts at the
+            start, after the push and at the end (also saved next to the
+            outputs as push_apart_stats.json), to show how much the push
+            cleared and how much the fallback did.
 
     Returns:
         list of trimesh.Trimesh: The repaired surfaces, in the input order.
@@ -226,6 +338,9 @@ def push_apart_multi_repair(meshes, names=None, step=0.2, rings=3,
     if is_fixed.all():
         raise ValueError("All surfaces are frozen, so nothing can move.")
     names = names or [f"surface {k}" for k in range(len(meshes))]
+    if guard_self is None:
+        guard_self = len(meshes) > 1
+    stats = {} if stats is None else stats
     cleaned = [pymesh.remove_duplicated_vertices(mesh)[0] for mesh in meshes]
     surfaces = [(np.asarray(mesh.vertices, dtype=float),
                  np.asarray(mesh.faces, dtype=np.int64)) for mesh in cleaned]
@@ -287,6 +402,7 @@ def push_apart_multi_repair(meshes, names=None, step=0.2, rings=3,
             stale += 1
         if iteration == 1:
             initial = _count_by_pair(pairs, labels, names)
+            stats["start"] = initial
             print(f"Crossings at the start: {initial or 'none'}", flush=True)
             if frozen_count:
                 print(f"  ({frozen_count:,} more are between frozen surfaces "
@@ -365,6 +481,20 @@ def push_apart_multi_repair(meshes, names=None, step=0.2, rings=3,
     if verbose:
         _report_triangles("Push check", original, repaired, faces)
 
+    stats["after_push"] = _count_by_pair(
+        _split_frozen(_detect(repaired, faces), labels, is_fixed)[0], labels,
+        names)
+    if len(surfaces) > 1 and best and trim_leftovers:
+        # Several surfaces: trim (or, for a frozen inner surface, cover) what
+        # still crosses, near the crossings only. Surfaces change, so
+        # `faces`, `labels` and `starts` are rebuilt.
+        print("Trimming remaining crossings...", flush=True)
+        pieces = [(repaired[starts[k]:starts[k + 1]],
+                   faces[labels == k] - starts[k])
+                  for k in range(len(surfaces))]
+        pieces = _clear_leftovers(pieces, names, inside, is_fixed, scale,
+                                  trim_pad, max_tries=trim_tries)
+        repaired, faces, labels, starts = _stack(pieces)
     if len(surfaces) == 1:
         # Single surface: whatever is left can be cut, and walls can be
         # opened up. Both change the mesh, so `labels` and `starts` follow.
@@ -383,6 +513,9 @@ def push_apart_multi_repair(meshes, names=None, step=0.2, rings=3,
                           "crossings remaining.", flush=True)
             repaired = np.asarray(cut.vertices, dtype=float)
             faces = np.asarray(cut.faces, dtype=np.int64)
+            if len(_detect(repaired, faces)):
+                print("Rebuilding the crossings cutting left...", flush=True)
+                repaired, faces = _rebuild_outside(repaired, faces)
         if clearance > 0:
             print("Opening gaps...", flush=True)
             repaired = _open_gaps(repaired, faces, clearance * scale,
@@ -413,6 +546,20 @@ def push_apart_multi_repair(meshes, names=None, step=0.2, rings=3,
         print(f"  (plus {frozen_left:,} between frozen surfaces, unchanged)",
               flush=True)
 
+    stats["final"] = remaining
+    stats["volume_change_percent"] = {}
+    for k in range(len(surfaces)):
+        before = trimesh.Trimesh(*surfaces[k], process=False).volume
+        after = trimesh.Trimesh(repaired[starts[k]:starts[k + 1]],
+                                faces[labels == k] - starts[k],
+                                process=False).volume
+        stats["volume_change_percent"][names[k]] = (
+            round(100 * (abs(after) - abs(before)) / abs(before), 3)
+            if before else None)
+    _report_stats(stats)
+    fallback_on = (trim_leftovers if len(surfaces) > 1 else cut_leftovers)
+    clean = not remaining
+
     results = []
     for k in range(len(surfaces)):
         results.append(trimesh.Trimesh(repaired[starts[k]:starts[k + 1]],
@@ -420,7 +567,17 @@ def push_apart_multi_repair(meshes, names=None, step=0.2, rings=3,
                                        process=False))
     if output_paths:
         for result, path in zip(results, output_paths):
+            if not clean and fallback_on:
+                root, extension = os.path.splitext(path)
+                path = root + ".NOT_CLEAN" + extension
             result.export(path)
+        folder = os.path.dirname(os.path.abspath(output_paths[0]))
+        with open(os.path.join(folder, "push_apart_stats.json"), "w") as handle:
+            json.dump(stats, handle, indent=2)
+    if not clean and fallback_on and require_clean:
+        raise RuntimeError(f"Crossings are still left after every fallback: "
+                           f"{remaining}. Nothing was saved under the normal "
+                           f"names (look for .NOT_CLEAN files).")
     return results
 
 
@@ -455,6 +612,10 @@ def main(argv=None):
     parser.add_argument("--no-cut", action="store_true",
                         help="One surface only: don't cut the crossings left "
                              "after pushing.")
+    parser.add_argument("--no-trim", action="store_true",
+                        help="Several surfaces: don't trim off what still "
+                             "sticks out through the outer surface at the "
+                             "end.")
     parser.add_argument("--smooth", action="store_true",
                         help="Make the cut patches finer and smooth them "
                              "into the surrounding surface.")
@@ -465,7 +626,8 @@ def main(argv=None):
                              "be given several times.")
     parser.add_argument("--guard-self", action="store_true",
                         help="Undo any push that makes a moving surface "
-                             "cross itself where the input didn't.")
+                             "cross itself where the input didn't (always "
+                             "on for several surfaces).")
     parser.add_argument("--no-flip", action="store_true",
                         help="Don't flip the edges of squashed triangles at "
                              "the end.")
@@ -517,7 +679,7 @@ def main(argv=None):
     push_apart_multi_repair(
         [pymesh.load_mesh(path) for path in every],
         fixed=list(range(len(args.inputs), len(every))),
-        guard_self=args.guard_self,
+        guard_self=True if args.guard_self else None,
         names=[os.path.splitext(name)[0] for name in base_names],
         step=args.step, max_displacement=args.limit,
         step_decay=1.0 if args.no_step_down else args.step_decay,
@@ -526,6 +688,7 @@ def main(argv=None):
         flip_squashed=not args.no_flip, squashed_angle=args.squashed_angle,
         units="edge" if args.edge_units else "mm", verbose=args.verbose,
         cut_leftovers=not args.no_cut, smooth_patches=args.smooth,
+        trim_leftovers=not args.no_trim,
         clearance=args.gaps, output_paths=output_paths)
     for path in output_paths:
         print(f"Saved {path}")

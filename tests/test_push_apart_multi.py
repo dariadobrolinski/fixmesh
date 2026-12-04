@@ -2,6 +2,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 import numpy as np
 import open3d as o3d
@@ -108,7 +109,8 @@ class RepairTests(unittest.TestCase):
     def test_too_far_to_separate_stays_within_limit(self):
         meshes = [_sphere(1.0), _sphere(1.0, (1.0, 0, 0))]
         results = PM.push_apart_multi_repair(meshes, step=0.02,
-                                             max_displacement=0.1)
+                                             max_displacement=0.1,
+                                             trim_leftovers=False)
         for mesh, result in zip(meshes, results):
             moved = np.linalg.norm(result.vertices - mesh.vertices, axis=1)
             self.assertLessEqual(moved.max(), 0.1 + 1e-9)
@@ -146,7 +148,8 @@ class RepairTests(unittest.TestCase):
                      "-o", str(folder / "out"), "-s", "0.02", "-l", "0.3"])
             self.assertEqual(
                 sorted(p.name for p in (folder / "out").iterdir()),
-                ["push_apart_a.ply", "push_apart_b.ply"])
+                ["push_apart_a.ply", "push_apart_b.ply",
+                 "push_apart_stats.json"])
 
 
 class FrozenSurfaceTests(unittest.TestCase):
@@ -192,7 +195,103 @@ class FrozenSurfaceTests(unittest.TestCase):
                      "-o", str(folder / "out"), "-s", "0.02", "-l", "0.3"])
             self.assertEqual(
                 sorted(p.name for p in (folder / "out").iterdir()),
-                ["push_apart_a.ply"])
+                ["push_apart_a.ply", "push_apart_stats.json"])
+
+
+class TrimLeftoversTests(unittest.TestCase):
+    # The push is held to a fraction of an edge, far less than the overlap,
+    # so only the trim at the end can clear these. The spheres are tiny, so
+    # sizes are in edge lengths, not mm.
+    SETTINGS = dict(units="edge", step=0.25, max_displacement=0.25,
+                    flip_squashed=False, trim_pad=10)
+
+    def repair(self, **options):
+        inner, outer = _sphere(1.0, (0.3, 0, 0)), _sphere(1.1)
+        return PM.push_apart_multi_repair([inner, outer],
+                                          **{**self.SETTINGS, **options})
+
+    def test_crossings_remain_without_trimming(self):
+        self.assertGreater(_crossings(self.repair(trim_leftovers=False)), 0)
+
+    def test_trim_clears_crossings_and_keeps_one_shell(self):
+        results = self.repair()
+        self.assertEqual(_crossings(results), 0)
+        self.assertEqual(len(results[0].split(only_watertight=False)), 1)
+
+    def test_trim_only_changes_the_inner_surface(self):
+        outer = _sphere(1.1)
+        results = self.repair()
+        self.assertEqual(len(results[1].faces), len(outer.faces))
+
+    def test_oversized_boxes_are_refused_not_ruinous(self):
+        # A pad that swallows the whole toy sphere would wipe the surface,
+        # so every trim is refused and the run stops instead of returning.
+        with self.assertRaises(RuntimeError):
+            self.repair(trim_pad=1000)
+
+    def test_frozen_inner_surface_is_covered_not_trimmed(self):
+        # The inner surface can't change, so the outer one grows over it.
+        inner = _sphere(1.0, (0.3, 0, 0))
+        results = self.repair(fixed=[0])
+        self.assertEqual(_crossings(results), 0)
+        self.assertTrue(np.array_equal(results[0].vertices, inner.vertices))
+
+    def test_side_by_side_leftovers_are_trimmed(self):
+        meshes = [_sphere(1.0), _sphere(1.0, (1.2, 0, 0))]
+        results = PM.push_apart_multi_repair(meshes, **self.SETTINGS)
+        self.assertEqual(_crossings(results), 0)
+
+    def test_stats_split_push_and_fallback(self):
+        stats = {}
+        self.repair(stats=stats)
+        self.assertGreater(sum(stats["start"].values()), 0)
+        self.assertGreater(sum(stats["after_push"].values()), 0)
+        self.assertEqual(stats["final"], {})
+
+
+class GiveUpTests(unittest.TestCase):
+    def test_raises_and_marks_files_when_not_clean(self):
+        # One trim round with a pad far too small can't clear the overlap.
+        meshes = [_sphere(1.0, (0.3, 0, 0)), _sphere(1.1)]
+        with tempfile.TemporaryDirectory() as folder:
+            paths = [str(Path(folder) / "a.ply"), str(Path(folder) / "b.ply")]
+            with unittest.mock.patch.object(
+                    PM, "_clear_leftovers", lambda pieces, *a, **k: pieces):
+                with self.assertRaises(RuntimeError):
+                    PM.push_apart_multi_repair(
+                        meshes, units="edge", step=0.25,
+                        max_displacement=0.25, output_paths=paths)
+            names = sorted(p.name for p in Path(folder).iterdir())
+            self.assertEqual(names, ["a.NOT_CLEAN.ply", "b.NOT_CLEAN.ply",
+                                     "push_apart_stats.json"])
+
+
+class KenichiSpheresTests(unittest.TestCase):
+    """Kenichi's test meshes: overlapping spheres (and a sphere and a cube)
+    side by side, each one file holding several surfaces."""
+
+    def check(self, name, **options):
+        mesh = trimesh.load(str(ROOT / "tests" / "data" / f"{name}.ply"),
+                            process=False)
+        parts = [pymesh.form_mesh(p.vertices, p.faces)
+                 for p in mesh.split(only_watertight=False)]
+        results = PM.push_apart_multi_repair(parts, units="edge", **options)
+        self.assertEqual(_crossings(results), 0)
+
+    def test_two_spheres(self):
+        self.check("two_spheres")
+
+    def test_three_spheres(self):
+        self.check("three_spheres")
+
+    def test_sphere_and_cube(self):
+        self.check("sphere_cube")
+
+    def test_two_spheres_with_too_little_room_to_push(self):
+        self.check("two_spheres", max_displacement=0.05, trim_pad=10)
+
+    def test_sphere_and_cube_with_too_little_room_to_push(self):
+        self.check("sphere_cube", max_displacement=0.05, trim_pad=10)
 
 
 class GuardSelfTests(unittest.TestCase):
@@ -243,7 +342,7 @@ class StepDownTests(unittest.TestCase):
     def run_with(self, **settings):
         return PM.push_apart_multi_repair(
             self.MESHES(), step=0.05, max_displacement=0.2, patience=3,
-            **settings)
+            trim_leftovers=False, **settings)
 
     def test_stepping_down_never_ends_with_more_crossings(self):
         # Both runs follow the same path until the first stall, and the
@@ -295,7 +394,7 @@ class StepDownTests(unittest.TestCase):
                 PM.main([str(folder / "a.ply"), str(folder / "b.ply"),
                          "-o", str(folder / "out"), "-s", "0.02", "-l", "0.3"]
                         + extra)
-            self.assertEqual(len(list((folder / "out").iterdir())), 2)
+            self.assertEqual(len(list((folder / "out").iterdir())), 3)
 
 
 if __name__ == "__main__":

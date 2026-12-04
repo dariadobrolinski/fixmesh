@@ -39,3 +39,33 @@ the hole, which flattens the sulcus. Push apart doesn't delete anything.
 6. If a few crossings are still left, cut just those.
 
 The fold keeps its depth and only gets a little wider.
+
+## Several surfaces (gray matter and white matter)
+
+`methods/push_apart_multi.py` runs push apart on several surfaces at once, so
+the crossings between them (white matter poking through gray matter) are fixed
+as well as each surface's own. Test case: `factor_0` gray matter with the
+MNL017 white matter.
+
+| Step | What happens | Crossings (factor_0, WM-only run) |
+|---|---|---|
+| Start | WM sticks out through GM in many places | 27,946 |
+| Push apart | Both walls back away (WM inward, GM outward). Stalls when a wall has nowhere left to go | 4,695 |
+| Trim (`methods/trim.py`) | Slice off only the part of the WM that still sticks out, inside boxes around the crossings | 6 |
+| Nudge | Move the last few faces inward in tiny steps | 0 |
+
+**Why the push stalls.** About 40% of what is left is two places at the back
+of the head where the gray matter surface is about 3 mm short of the white
+matter (a large area, not a thin sliver), and about 30% is one thin sheet along
+the midline. Moving walls further does not help: the gray matter has no room
+outward (the opposite wall is right there) and the white matter is too thin to
+shrink without folding into itself.
+
+**Why trim instead of cut.** `cut_repair` deletes the crossing faces and fills
+the holes. White matter is joined across the two hemispheres, and cutting at
+those joins tears it apart: in a test it lost 59% of its volume. Trimming
+removes only the part that sticks out (2.8% of the volume here) and leaves
+everything away from the crossings exactly as it was. The white matter
+does end up as three pieces (two hemispheres and the brainstem), because the
+joins between them pass through the gray matter surface; with two separate gray
+matter hemispheres there is no way to keep them joined and have zero crossings.
