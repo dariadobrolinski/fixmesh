@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>fixmesh: pushing crossing surfaces apart</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css?v=10">
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<canvas id="view" aria-label="3D view of the selected mesh. Drag to rotate, scroll to zoom."></canvas>
+
+<aside id="rail">
+  <header>
+    <h1>fixmesh</h1>
+    <p class="lede">Brain surfaces from scans often pass through themselves. Cutting the crossings out flattens the folds; <em>push_apart</em> moves the walls apart instead.</p>
+  </header>
+
+  <section aria-labelledby="scene-h">
+    <h2 id="scene-h">Example</h2>
+    <div id="scenes" class="stack" role="radiogroup" aria-labelledby="scene-h"></div>
+  </section>
+
+  <section aria-labelledby="cmp-h">
+    <h2 id="cmp-h">Compare</h2>
+    <div class="pickers">
+      <label>Left <select id="left"></select></label>
+      <label>Right <select id="right"></select></label>
+    </div>
+    <p id="note-left" class="note"></p>
+    <p id="note-right" class="note"></p>
+  </section>
+
+  <section aria-labelledby="show-h">
+    <h2 id="show-h">Show</h2>
+    <label class="check"><input type="checkbox" id="crossings" checked> Crossings in red</label>
+    <label class="check"><input type="checkbox" id="wire"> Triangle edges</label>
+    <label class="check"><input type="checkbox" id="spin"> Rotate slowly</label>
+    <label class="range">Slice through <input type="range" id="slice" min="0" max="100" value="100"></label>
+    <button id="reset" type="button">Reset camera</button>
+  </section>
+
+  <footer>
+    <a href="https://github.com/dariadobrolinski/fixmesh">Code and README on GitHub</a>
+    <p>Crossing marks are drawn a little wider than the crossings themselves. Many crossings sit deep inside the folds; use the slice to see them.</p>
+    <p>Drag to rotate, right-drag to pan, scroll to zoom. Drag the line to wipe between the two sides.</p>
+  </footer>
+</aside>
+
+<div id="divider" role="slider" tabindex="0" aria-label="Wipe between left and right" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50"><span></span></div>
+<div id="stat-left" class="stat"></div>
+<div id="stat-right" class="stat"></div>
+<div id="loading" role="status">Loading meshes</div>
+
+<script type="module" src="viewer.js?v=10"></script>
+</body>
+</html>

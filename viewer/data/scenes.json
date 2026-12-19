@@ -1,0 +1,170 @@
+[
+ {
+  "key": "overview",
+  "title": "Whole brain",
+  "slice": null,
+  "view": null,
+  "center": [
+   0.25,
+   -18.684,
+   38.816
+  ],
+  "views": [
+   {
+    "name": "before",
+    "note": "Every red triangle passes through another part of the same surface, mostly where the two walls of a fold meet.",
+    "layers": [
+     {
+      "label": "brain",
+      "color": "#93a9c4",
+      "file": "overview_before_0.bin"
+     },
+     {
+      "label": "brain crossings",
+      "color": "#ff3b3b",
+      "crossing": true,
+      "file": "overview_before_0_x.bin"
+     }
+    ],
+    "crossing_faces_in_view": 48870,
+    "stats": {
+     "Crossings": "49,851",
+     "Deep folds lost": "0%"
+    }
+   },
+   {
+    "name": "kenichi",
+    "note": "Kenichi's cut deletes the crossing triangles once and fills the holes. Some crossings are left, and filled folds lose depth.",
+    "layers": [
+     {
+      "label": "brain",
+      "color": "#93a9c4",
+      "file": "overview_kenichi_0.bin"
+     },
+     {
+      "label": "brain crossings",
+      "color": "#ff3b3b",
+      "crossing": true,
+      "file": "overview_kenichi_0_x.bin"
+     }
+    ],
+    "crossing_faces_in_view": 1165,
+    "stats": {
+     "Crossings": "1,213",
+     "Deep folds lost": "6.78%"
+    }
+   },
+   {
+    "name": "cut",
+    "note": "Cutting until clean leaves no crossings, but the patches stretch across the folds and fill them in.",
+    "layers": [
+     {
+      "label": "brain",
+      "color": "#93a9c4",
+      "file": "overview_cut_0.bin"
+     }
+    ],
+    "crossing_faces_in_view": 0,
+    "stats": {
+     "Crossings": "0",
+     "Deep folds lost": "7.19%"
+    }
+   },
+   {
+    "name": "push_apart",
+    "note": "push_apart moves the walls apart instead of cutting them: no crossings, and the folds keep their depth.",
+    "layers": [
+     {
+      "label": "brain",
+      "color": "#93a9c4",
+      "file": "overview_push_apart_0.bin"
+     }
+    ],
+    "crossing_faces_in_view": 0,
+    "stats": {
+     "Crossings": "0",
+     "Deep folds lost": "0.65%"
+    }
+   }
+  ]
+ },
+ {
+  "key": "layers",
+  "title": "Gray + white matter",
+  "slice": {
+   "axis": [
+    0,
+    1,
+    0
+   ],
+   "at": 0.5
+  },
+  "view": null,
+  "center": [
+   0.358,
+   -26.967,
+   34.569
+  ],
+  "views": [
+   {
+    "name": "before",
+    "note": "White matter (light) should sit inside gray matter, but pokes out through it in many places (red).",
+    "layers": [
+     {
+      "label": "gray matter",
+      "color": "#93a9c4",
+      "file": "layers_before_0.bin"
+     },
+     {
+      "label": "gray matter crossings",
+      "color": "#ff3b3b",
+      "crossing": true,
+      "file": "layers_before_0_x.bin"
+     },
+     {
+      "label": "white matter",
+      "color": "#f2f2ee",
+      "file": "layers_before_1.bin"
+     },
+     {
+      "label": "white matter crossings",
+      "color": "#ff3b3b",
+      "crossing": true,
+      "file": "layers_before_1_x.bin"
+     }
+    ],
+    "crossing_faces_in_view": 26808,
+    "stats": {
+     "GM\u2013WM crossings": "27,946"
+    }
+   },
+   {
+    "name": "push_apart",
+    "note": "push_apart moves white matter in and gray matter out; the little it can't push apart is trimmed. 86% of crossings are cleared by the push alone. Two small white matter self-crossings are left (red).",
+    "layers": [
+     {
+      "label": "gray matter",
+      "color": "#93a9c4",
+      "file": "layers_push_apart_0.bin"
+     },
+     {
+      "label": "white matter",
+      "color": "#f2f2ee",
+      "file": "layers_push_apart_1.bin"
+     },
+     {
+      "label": "white matter crossings",
+      "color": "#ff3b3b",
+      "crossing": true,
+      "file": "layers_push_apart_1_x.bin"
+     }
+    ],
+    "crossing_faces_in_view": 3,
+    "stats": {
+     "GM\u2013WM crossings": "0",
+     "WM self-crossings": "2"
+    }
+   }
+  ]
+ }
+]

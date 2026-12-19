@@ -1,0 +1,110 @@
+:root {
+  --bg: #1c2530;
+  --panel: #232e3a;
+  --line: #34414f;
+  --text: #e6ebf0;
+  --muted: #8b99a8;
+  --red: #e5484d;
+  --cyan: #7cc6d6;
+  font-family: "Archivo", system-ui, sans-serif;
+  font-variation-settings: "wdth" 100;
+  color: var(--text);
+  background: var(--bg);
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; overflow: hidden; }
+
+#view { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+
+#rail {
+  position: fixed; top: 16px; left: 16px; bottom: 16px; width: 300px;
+  padding: 22px 20px; overflow-y: auto;
+  background: color-mix(in srgb, var(--panel) 92%, transparent);
+  border: 1px solid var(--line); border-radius: 10px;
+  display: flex; flex-direction: column; gap: 22px;
+  font-size: 14px; line-height: 1.45;
+}
+
+h1 {
+  margin: 0 0 8px; font-size: 40px; line-height: 1; letter-spacing: -0.01em;
+  font-weight: 800; font-variation-settings: "wdth" 62;
+}
+.lede { margin: 0; color: var(--muted); }
+.lede em { color: var(--text); font-style: normal; font-weight: 600; }
+
+h2 { margin: 0 0 10px; font-size: 15px; font-weight: 700; }
+
+.stack { display: flex; flex-direction: column; gap: 4px; }
+.stack button {
+  text-align: left; font: inherit; color: var(--text);
+  background: transparent; border: 1px solid transparent; border-radius: 6px;
+  padding: 7px 10px; cursor: pointer;
+}
+.stack button:hover { background: var(--line); }
+.stack button[aria-checked="true"] { border-color: var(--cyan); background: color-mix(in srgb, var(--cyan) 12%, transparent); }
+
+.pickers { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.pickers label { display: flex; flex-direction: column; gap: 4px; color: var(--muted); font-size: 13px; }
+select, #reset {
+  font: inherit; color: var(--text); background: var(--bg);
+  border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px;
+}
+#reset { cursor: pointer; margin-top: 6px; }
+#reset:hover { border-color: var(--muted); }
+
+.note { margin: 10px 0 0; color: var(--muted); font-size: 13px; }
+.note b { color: var(--text); font-weight: 600; }
+
+.check { display: flex; gap: 8px; align-items: center; margin-bottom: 6px; cursor: pointer; }
+.check input { accent-color: var(--cyan); }
+.range { display: flex; flex-direction: column; gap: 4px; margin-top: 6px; }
+.range input { accent-color: var(--cyan); width: 100%; }
+
+footer { margin-top: auto; font-size: 13px; color: var(--muted); }
+footer p { margin: 6px 0 0; }
+a { color: var(--cyan); }
+
+:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+
+#divider {
+  position: fixed; top: 0; bottom: 0; width: 24px; margin-left: -12px;
+  cursor: ew-resize; touch-action: none; z-index: 2;
+}
+#divider span {
+  position: absolute; left: 11px; top: 0; bottom: 0; width: 2px;
+  background: var(--text); opacity: 0.85;
+}
+#divider::after {
+  content: ""; position: absolute; left: 3px; top: 50%; width: 18px; height: 44px;
+  margin-top: -22px; border-radius: 9px; background: var(--text);
+}
+
+.stat {
+  position: fixed; bottom: 22px; z-index: 1; pointer-events: none;
+  padding: 10px 14px; border-radius: 8px;
+  background: color-mix(in srgb, var(--panel) 88%, transparent);
+  border: 1px solid var(--line); font-size: 13px; color: var(--muted);
+  min-width: 170px;
+}
+.stat .name { color: var(--text); font-weight: 700; font-size: 15px; display: block; margin-bottom: 4px; }
+.stat .row { display: flex; justify-content: space-between; gap: 16px; }
+.stat .num { color: var(--text); font-weight: 800; font-size: 22px; font-variation-settings: "wdth" 75; line-height: 1.1; }
+.stat .num.bad { color: var(--red); }
+
+#loading {
+  position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%);
+  color: var(--muted); font-size: 15px; z-index: 3; pointer-events: none;
+}
+#loading[hidden] { display: none; }
+
+/* Teaser: just the meshes. */
+body.teaser #rail, body.teaser .stat, body.teaser #loading { display: none; }
+body.teaser #divider { pointer-events: none; }
+body.teaser #divider::after { display: none; }
+
+@media (max-width: 760px) {
+  #rail { top: auto; left: 8px; right: 8px; bottom: 8px; width: auto; max-height: 45vh; gap: 14px; padding: 14px; }
+  h1 { font-size: 30px; }
+  .stat { top: 12px; bottom: auto; min-width: 0; }
+}

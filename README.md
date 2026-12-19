@@ -144,6 +144,20 @@ Scripts in `eval/` (run with the `pymesh_env` Python):
 | `make_scirun_network.py`, `make_scirun_compare.py` | Build SCIRun networks to view surfaces, or before/after versions side by side |
 | `split_smesh.py` | Split a TetGen `.smesh` into one STL per surface |
 
+## Interactive viewer
+
+`viewer/` is a static web page (three.js) that compares meshes before and
+after repair. Drag the line to wipe between the two sides. It shows the whole
+brain with each method, and gray + white matter sliced open. To run it
+locally:
+
+```bash
+python3 -m http.server 8765 --directory viewer
+```
+
+Then open http://localhost:8765. The meshes in `viewer/data/` are made with
+`eval/export_viewer_data.py` from the factor_0 results in `examples/outputs/`.
+
 ## Acknowledgement
 
 Based on Kenichi Maeda's fixmesh. Parts of the code were written with help
