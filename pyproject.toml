@@ -12,7 +12,7 @@ requires-python = ">=3.10"
 # package. Set up pymesh_env first, then: pip install -e . --no-deps
 
 [project.scripts]
-push_apart = "fixmesh.methods.push_apart:main"
+push_apart = "fixmesh.methods.push_apart_multi:main"
 push_apart_multi = "fixmesh.methods.push_apart_multi:main"
 
 [tool.setuptools.packages.find]
