@@ -147,4 +147,4 @@ Scripts in `eval/` (run with the `pymesh_env` Python):
 ## Acknowledgement
 
 Based on Kenichi Maeda's fixmesh. Parts of the code were written with help
-from ChatGPT and Claude (Anthropic).
+from Claude (Anthropic).
