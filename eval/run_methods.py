@@ -5,7 +5,7 @@ so outputs can be opened side by side instead of overwriting one file.
 Each run writes <output_dir>/<method>.stl and <method>.log (console output).
 
 To run:
-python eval/run_methods.py <input.stl> [--methods kenichi graft ...] [--output-dir examples/outputs]
+python eval/run_methods.py <input.stl> [--methods cut push_apart ...] [--output-dir examples/outputs]
     [--set name=value ...]   e.g. --set units=mm max_displacement=1.5
     [--name NAME]            files are saved as NAME.stl / NAME.log
                              instead of <method>.stl (one method only)
@@ -24,7 +24,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import fixmesh  # noqa: E402
 
 METHODS = {
-    "kenichi": fixmesh.kenichi_cut_repair,
     "cut": fixmesh.cut_repair,
     "push_apart": fixmesh.push_apart_repair,
 }

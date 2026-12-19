@@ -17,6 +17,7 @@ cd fixmesh
 ```python
 result = fixmesh.cut_repair(mesh)          # cut the crossing faces and patch the holes
 result = fixmesh.push_apart_repair(mesh)   # push crossing walls apart instead of cutting
+results = fixmesh.push_apart_multi_repair([gm, wm])  # several surfaces, ends at 0 crossings
 ```
 
 See `docs/methods_comparison.md` for how the methods compare.
