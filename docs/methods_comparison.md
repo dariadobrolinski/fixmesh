@@ -4,7 +4,7 @@ Results are on `examples/both_factor_0.stl`.
 
 | | Kenichi | Cut | Push apart |
 |---|---|---|---|
-| **File** | original fixmesh (removed) | `methods/cut.py` | `methods/push_apart.py` |
+| **File** | `methods/kenichi.py` (baseline) | `methods/cut.py` | `methods/push_apart.py` |
 | **Crossing faces** | Deleted, once | Deleted, repeated until none are left | Not deleted: pushed back into their own gyrus, a little at a time |
 | **Cut-off gyri** | Thrown away | Reattached if big enough | None (nothing is cut) |
 | **Holes** | Filled by PyMeshFix | Filled by PyMeshFix, then subdivided and smoothed | None (only if a few crossings are left at the end, the cut method handles those) |
