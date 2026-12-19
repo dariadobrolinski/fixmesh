@@ -12,3 +12,4 @@ docs/_build/
 *.stl
 examples/outputs/
 examples/push_apart/
+paper/
