@@ -31,6 +31,11 @@ from scipy import sparse
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 
+# Boolean engine. libigl's works from winding numbers, so surfaces that touch
+# themselves or have an edge shared by more than two faces are fine; CGAL's
+# refuses those, and crashed on some brain surfaces.
+ENGINE = "igl"
+
 
 # Gives the surface with its triangles facing outward (a closed surface that
 # is inside out has negative volume), which the boolean operations need.
@@ -73,26 +78,34 @@ def _boxes_around(points, link, pad):
         box.apply_translation((low + high) / 2)
         box = pymesh.form_mesh(box.vertices, box.faces)
         region = box if region is None else pymesh.boolean(
-            region, box, "union", engine="cgal")
+            region, box, "union", engine=ENGINE)
     return region
 
 
 # The surface moved along its normals by `gap`: inward (shrunk) for a
-# negative gap, outward (grown) for a positive one. If that makes it cross
-# itself (a very thin fold), the gap is halved until it doesn't.
-def _offset(surface, gap):
+# negative gap, outward (grown) for a positive one. Where that makes it cross
+# itself (walls resting right against each other, which cross at any gap),
+# those spots and their neighbors are left where they were, a ring wider
+# each time, until nothing crosses. The surface as given doesn't cross
+# itself, so this always ends. Returns the moved surface and the points that
+# were held.
+def _offset(surface, gap, max_rings=20):
     mesh = trimesh.Trimesh(surface[0], surface[1], process=False)
-    for _ in range(6):
-        moved = pymesh.form_mesh(mesh.vertices + gap * mesh.vertex_normals,
-                                 mesh.faces)
-        if len(pymesh.detect_self_intersection(moved)) == 0:
-            return moved
-        gap /= 2
+    faces = np.asarray(mesh.faces)
+    step = gap * np.asarray(mesh.vertex_normals)
+    held = np.zeros(len(mesh.vertices), dtype=bool)
+    for _ in range(max_rings):
+        moved = pymesh.form_mesh(mesh.vertices + step * ~held[:, None], faces)
+        pairs = np.asarray(pymesh.detect_self_intersection(moved))
+        if len(pairs) == 0:
+            return moved, np.asarray(mesh.vertices)[held]
+        held[faces[pairs.ravel()].ravel()] = True
+        held[faces[held[faces].any(axis=1)].ravel()] = True
     raise RuntimeError("the surface crosses itself when offset")
 
 
 def _shrunk(outer, gap):
-    return _offset(outer, -gap)
+    return _offset(outer, -gap)[0]
 
 
 # Keeps only the pieces of a surface bigger than `min_volume`.
@@ -115,18 +128,30 @@ def _drop_fragments(vertices, faces, min_volume):
 #   "cover":    adds what of `other` grown by `gap` lies outside it
 #               (surface is the outer one; other pokes through it and can't
 #               move, so the outer one grows over it)
-def _slice_off(surface, other, found, pad, link, gap, mode="nested"):
+#
+# Where `other` couldn't be offset (its walls rest against each other, see
+# _offset), the trimmed edge would end exactly on `other` and still touch it.
+# So when removing, everything within `punch` of those spots is removed too:
+# there is no room for the surface there anyway.
+def _slice_off(surface, other, found, pad, link, gap, mode="nested",
+               punch=0.5):
     centres = surface[0][surface[1][found]].mean(axis=1)
     boxes = _boxes_around(centres, link, pad)
+    moved, held = _offset(other, -gap if mode == "nested" else gap)
     if mode == "nested":
-        cutter = pymesh.boolean(boxes, _shrunk(other, gap), "difference",
-                                engine="cgal")
+        cutter = pymesh.boolean(boxes, moved, "difference", engine=ENGINE)
     else:
-        cutter = pymesh.boolean(boxes, _offset(other, gap), "intersection",
-                                engine="cgal")
+        cutter = pymesh.boolean(boxes, moved, "intersection", engine=ENGINE)
+    if mode != "cover" and len(held):
+        near, _ = cKDTree(centres).query(held, distance_upper_bound=pad)
+        held = held[np.isfinite(near)]
+        if len(held):
+            cutter = pymesh.boolean(cutter,
+                                    _boxes_around(held, punch, punch),
+                                    "union", engine=ENGINE)
     operation = "union" if mode == "cover" else "difference"
     result = pymesh.boolean(pymesh.form_mesh(*surface), cutter, operation,
-                            engine="cgal")
+                            engine=ENGINE)
     return (np.asarray(result.vertices, dtype=float),
             np.asarray(result.faces, dtype=np.int64))
 
@@ -158,10 +183,66 @@ def _nudge_inward(inner, outer, step, max_nudges, patience=5):
     return best_vertices, best[1]
 
 
+# Pulls the corners of the faces that still cross onto the right side of
+# `other`: each one that is on the wrong side (outside `other` when nested,
+# inside it otherwise) goes to the nearest point of `other` and then `gap`
+# past it. The corners of faces next to them follow by half as much, so the
+# pull doesn't make a spike. Repeats while that lowers the count, and keeps
+# the best state seen (a pull that folds the surface into itself shows up as
+# new self-crossings).
+def _pull_across(surface, other, gap, mode, rounds=10):
+    vertices, faces = surface
+    other_mesh = pymesh.form_mesh(*other)
+    adjacency = sparse.coo_matrix(
+        (np.ones(faces.size), (np.repeat(np.arange(len(faces)), 3),
+                               faces.ravel())),
+        shape=(len(faces), len(vertices))).tocsr()
+    found, between, own = _crossings((vertices, faces), other)
+    best, best_vertices = (between + own, between), vertices
+    for _ in range(rounds):
+        if between == 0:
+            break
+        corners = np.unique(faces[found].ravel())
+        _, nearest_face, nearest = pymesh.distance_to_mesh(
+            other_mesh, vertices[corners])
+        winding = pymesh.compute_winding_number(other_mesh,
+                                                vertices[corners])
+        normals = trimesh.Trimesh(*other, process=False).face_normals[
+            nearest_face]
+        if mode == "nested":
+            # Inside is against the outward normal.
+            target = nearest - gap * normals
+            wrong = winding < 0.5
+        else:
+            target = nearest + gap * normals
+            wrong = winding > 0.5
+        # Corners right at the surface count as wrong too: they are what
+        # makes faces touch.
+        close = np.linalg.norm(vertices[corners] - nearest, axis=1) < gap
+        move = corners[wrong | close]
+        if len(move) == 0:
+            break
+        shift = np.zeros_like(vertices)
+        shift[move] = (target - vertices[corners])[wrong | close]
+        vertices = vertices + shift
+        # Neighbors (sharing a face with a moved corner) follow by half the
+        # mean shift of the moved corners they touch.
+        shares = (adjacency[:, move].T @ adjacency).tocsr()   # move x all
+        shares.data[:] = 1
+        totals = np.asarray(shares.sum(axis=0)).ravel()
+        around = np.setdiff1d(np.nonzero(totals)[0], move)
+        follow = (shares.T @ shift[move])[around] / totals[around, None]
+        vertices[around] += 0.5 * follow
+        found, between, own = _crossings((vertices, faces), other)
+        if between + own < best[0]:
+            best, best_vertices = (between + own, between), vertices
+    return best_vertices, best[1]
+
+
 def trim_inner_surface(inner, outer, pad=4.0, link=3.0, gap=0.005,
                        min_fragment_volume=200.0, nudge_step=0.02,
                        max_nudges=40, max_rounds=3, max_loss=0.5,
-                       verbose=False, mode="nested"):
+                       verbose=False, mode="nested", punch=0.5):
     """Slice off the part of `inner` that sticks out through `outer`.
 
     `mode` picks the case (see also trim_neighbor and cover_inner_surface):
@@ -189,6 +270,9 @@ def trim_inner_surface(inner, outer, pad=4.0, link=3.0, gap=0.005,
             trim may remove. More than this means something went wrong (for
             example boxes big enough to swallow the whole outer surface), and
             a RuntimeError is raised instead of returning a ruined surface.
+        punch (float): Where the outer surface's walls rest against each
+            other, everything of the inner surface within this distance is
+            removed too (see _slice_off). Default 0.5 (mm).
         verbose (bool): Print what each step did.
 
     Returns:
@@ -202,18 +286,30 @@ def trim_inner_surface(inner, outer, pad=4.0, link=3.0, gap=0.005,
     before = trimesh.Trimesh(*inner, process=False).volume
     vertices, faces = inner
     # Each slice leaves a few tiny crossings from rounding; slicing again
-    # around what is left usually clears them.
-    for rounds in range(1, max_rounds + 1):
-        vertices, faces = _slice_off((vertices, faces), outer, found, pad,
-                                     link, gap, mode)
-        found, between, _ = _crossings((vertices, faces), outer)
+    # around what is left can clear them. But slicing a surface that just
+    # came out of a slice can leave slivers that cross each other, so a
+    # slice that makes the surface cross itself more is thrown away.
+    _, _, own = _crossings((vertices, faces), outer)
+    rounds = 0
+    for attempt in range(1, max_rounds + 1):
+        new_vertices, new_faces = _slice_off((vertices, faces), outer, found,
+                                             pad, link, gap, mode, punch)
+        new_found, new_between, new_own = _crossings(
+            (new_vertices, new_faces), outer)
+        if attempt > 1 and new_own > own:
+            break
+        vertices, faces, found, between, own = (
+            new_vertices, new_faces, new_found, new_between, new_own)
+        rounds = attempt
         if between == 0:
             break
     vertices, faces, dropped = _drop_fragments(vertices, faces,
                                                min_fragment_volume)
-    step = -nudge_step if mode == "cover" else nudge_step
-    vertices, left = _nudge_inward((vertices, faces), outer, step,
-                                   max_nudges)
+    vertices, left = _pull_across((vertices, faces), outer, 2 * gap, mode)
+    if left:
+        step = -nudge_step if mode == "cover" else nudge_step
+        vertices, left = _nudge_inward((vertices, faces), outer, step,
+                                       max_nudges)
     after = (trimesh.Trimesh(vertices, faces, process=False).volume
              if len(faces) else 0.0)
     if abs(before - after) > max_loss * before:

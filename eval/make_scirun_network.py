@@ -120,6 +120,42 @@ def build(template, out_path, surfaces):
         out.write("\n")
 
 
+# Labels modules ({module id: text}) with module notes (what
+# SCIRun's "Edit note" writes). The note types are new to the archive, so they
+# take the class ids right after the notes map, and every later class id moves
+# up by two.
+def _add_notes(text, labels):
+    match = re.search(r'<moduleNotes class_id="(\d+)"[^>]*>\s*<count>0</count>'
+                      r'\s*<item_version>0</item_version>\s*</moduleNotes>', text)
+    if match is None:
+        sys.exit("template's module notes are not empty; can't add labels")
+    base = int(match.group(1))
+
+    def shift(m):
+        n = int(m.group(2))
+        return f'{m.group(1)}="{n + 2 if n > base else n}"'
+    head, tail = text[:match.start()], text[match.end():]
+    tail = re.sub(r'(class_id(?:_reference)?)="(\d+)"', shift, tail)
+
+    def escape(t):
+        return (t.replace("&", "&amp;").replace("<", "&lt;")
+                .replace(">", "&gt;").replace('"', "&quot;"))
+    items = []
+    for k, (module, name) in enumerate(labels.items()):
+        html = escape(f'<p><span style="color:#ffffff;">{escape(name)}</span></p>')
+        ids = (f' class_id="{base + 1}" tracking_level="0" version="0"', 
+               f' class_id="{base + 2}" tracking_level="0" version="0"') \
+            if k == 0 else ("", "")
+        items.append(f"<item{ids[0]}><first>{module}</first>"
+                     f"<second{ids[1]}><noteHTML>{html}</noteHTML>"
+                     f"<noteText>{escape(name)}</noteText><position>0</position>"
+                     f"<fontSize>13</fontSize></second></item>")
+    notes = (f'<moduleNotes class_id="{base}" tracking_level="0" version="0">'
+             f"<count>{len(labels)}</count><item_version>0</item_version>"
+             + "".join(items) + "</moduleNotes>")
+    return head + notes + tail
+
+
 def _parse(spec):
     name, _, rest = spec.partition("=")
     path, *extras = rest.split(":")

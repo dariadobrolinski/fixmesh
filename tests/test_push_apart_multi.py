@@ -223,11 +223,27 @@ class TrimLeftoversTests(unittest.TestCase):
         results = self.repair()
         self.assertEqual(len(results[1].faces), len(outer.faces))
 
-    def test_oversized_boxes_are_refused_not_ruinous(self):
-        # A pad that swallows the whole toy sphere would wipe the surface,
-        # so every trim is refused and the run stops instead of returning.
-        with self.assertRaises(RuntimeError):
-            self.repair(trim_pad=1000)
+    def test_oversized_boxes_still_only_trim_what_sticks_out(self):
+        # A box that swallows both spheres: the inner one is still only cut
+        # where it lies outside the outer one, so most of it is kept.
+        inner = _sphere(1.0, (0.3, 0, 0))
+        results = self.repair(trim_pad=1000)
+        self.assertEqual(_crossings(results), 0)
+        before = trimesh.Trimesh(inner.vertices, inner.faces).volume
+        self.assertGreater(results[0].volume, 0.8 * before)
+
+    def test_outer_covers_when_trimming_the_inner_leaves_crossings(self):
+        # Trimming can fail where the outer surface is folded (it can't be
+        # shrunk cleanly there); the outer one then grows over the inner.
+        inner = _sphere(1.0, (0.3, 0, 0))
+        failed = lambda surface, other, **options: (surface, 5)
+        with unittest.mock.patch.object(PM, "trim_inner_surface", failed):
+            results = self.repair()
+        self.assertEqual(_crossings(results), 0)
+        # The outer one grew (it is no longer the pushed sphere), the inner
+        # one kept every face.
+        self.assertNotEqual(len(results[1].faces), len(_sphere(1.1).faces))
+        self.assertEqual(len(results[0].faces), len(inner.faces))
 
     def test_frozen_inner_surface_is_covered_not_trimmed(self):
         # The inner surface can't change, so the outer one grows over it.
@@ -247,6 +263,29 @@ class TrimLeftoversTests(unittest.TestCase):
         self.assertGreater(sum(stats["start"].values()), 0)
         self.assertGreater(sum(stats["after_push"].values()), 0)
         self.assertEqual(stats["final"], {})
+
+
+class FarFrozenTests(unittest.TestCase):
+    def test_far_frozen_surface_is_left_out_but_returned(self):
+        meshes = [_sphere(1.0), _sphere(1.0, (1.9, 0, 0)),
+                  _sphere(1.0, (50, 0, 0))]
+        far = PM._far_frozen([_as_surface(m) for m in meshes],
+                             np.array([False, False, True]), 0.3, "mm")
+        self.assertTrue(far[2])
+        stats = {}
+        results = PM.push_apart_multi_repair(meshes, step=0.02,
+                                             max_displacement=0.3, fixed=[2],
+                                             stats=stats)
+        self.assertEqual(_crossings(results), 0)
+        self.assertTrue(np.array_equal(results[2].vertices,
+                                       meshes[2].vertices))
+        self.assertEqual(stats["final"], {})
+
+    def test_near_frozen_surface_is_kept(self):
+        meshes = [_sphere(1.0), _sphere(1.0, (2.2, 0, 0))]
+        far = PM._far_frozen([_as_surface(m) for m in meshes],
+                             np.array([False, True]), 0.3, "mm")
+        self.assertFalse(far[1])
 
 
 class GiveUpTests(unittest.TestCase):
@@ -320,7 +359,7 @@ class GuardSelfTests(unittest.TestCase):
         with mock.patch.object(PM, "_new_self_pairs", side_effect=fake):
             results = PM.push_apart_multi_repair(
                 meshes, step=0.02, max_displacement=0.3, flip_squashed=False,
-                guard_self=True, max_iters=8)
+                guard_self=True, max_iters=8, settle_walls=False)
         self.assertEqual(len(results), 2)
         self.assertGreaterEqual(calls["n"], 4)
 
@@ -395,6 +434,200 @@ class StepDownTests(unittest.TestCase):
                          "-o", str(folder / "out"), "-s", "0.02", "-l", "0.3"]
                         + extra)
             self.assertEqual(len(list((folder / "out").iterdir())), 3)
+
+
+
+class OffsetTests(unittest.TestCase):
+    def test_offset_holds_back_walls_resting_together(self):
+        # Two boxes a hair apart: grown by more than the gap they would
+        # cross, so the facing walls are held where they are.
+        from fixmesh.methods import trim
+        a = trimesh.creation.box(extents=(1, 1, 1))
+        a = a.subdivide().subdivide()
+        b = a.copy()
+        b.apply_translation((1.001, 0, 0))
+        both = trimesh.util.concatenate([a, b])
+        grown, held = trim._offset((both.vertices, both.faces), 0.01)
+        self.assertEqual(len(pymesh.detect_self_intersection(grown)), 0)
+        self.assertGreater(len(held), 0)
+
+
+class NoPushTests(unittest.TestCase):
+    def test_no_push_goes_straight_to_the_trim(self):
+        inner, outer = _sphere(1.0, (0.3, 0, 0)), _sphere(1.1)
+        stats = {}
+        results = PM.push_apart_multi_repair([inner, outer], units="edge",
+                                             max_iters=0, trim_pad=10,
+                                             flip_squashed=False, stats=stats)
+        self.assertEqual(_crossings(results), 0)
+        self.assertEqual(stats["start"], stats["after_push"])
+        self.assertTrue(np.array_equal(results[1].vertices, outer.vertices))
+
+
+def _scramble(mesh, share=0.3, seed=0, invert=False):
+    """The same sphere with a random share of its triangles saved in the
+    other corner order, as some programs do; `invert` flips all of them
+    first, as a program with the opposite convention would."""
+    faces = np.asarray(mesh.faces, dtype=np.int64).copy()
+    if invert:
+        faces = faces[:, [0, 2, 1]]
+    flip = np.random.default_rng(seed).random(len(faces)) < share
+    faces[flip] = faces[flip][:, [0, 2, 1]]
+    return pymesh.form_mesh(np.asarray(mesh.vertices), faces)
+
+
+class OrientationTests(unittest.TestCase):
+    def assert_faces_out(self, vertices, faces):
+        result = trimesh.Trimesh(vertices, faces, process=False)
+        self.assertTrue(result.is_winding_consistent)
+        self.assertGreater(result.volume, 0)
+
+    def test_mixed_triangles_are_turned_to_face_out(self):
+        sphere = _sphere(1.0)
+        scrambled = _scramble(sphere)
+        faces, stats = PM._orient_outward(*_as_surface(scrambled))
+        self.assert_faces_out(np.asarray(sphere.vertices), faces)
+        self.assertTrue(np.array_equal(faces, sphere.faces))
+        flipped = (np.asarray(scrambled.faces) != sphere.faces).any(axis=1)
+        self.assertEqual(stats["flipped"], flipped.sum())
+        self.assertEqual(stats["conflicts"], 0)
+
+    def test_inside_out_surface_is_turned_round(self):
+        sphere = _sphere(1.0)
+        faces, stats = PM._orient_outward(
+            *_as_surface(_scramble(sphere, share=0, invert=True)))
+        self.assertTrue(np.array_equal(faces, sphere.faces))
+        self.assertEqual(stats["inverted_pieces"], 1)
+
+    def test_mostly_inside_out_and_mixed(self):
+        sphere = _sphere(1.0)
+        faces, _ = PM._orient_outward(
+            *_as_surface(_scramble(sphere, share=0.2, invert=True)))
+        self.assertTrue(np.array_equal(faces, sphere.faces))
+
+    def test_each_piece_is_oriented_on_its_own(self):
+        a, b = _sphere(1.0), _sphere(1.0, (3, 0, 0))
+        vertices, faces, _, _ = PM._stack(
+            [_as_surface(_scramble(a, seed=1)),
+             _as_surface(_scramble(b, invert=True, seed=2))])
+        oriented, _ = PM._orient_outward(vertices, faces)
+        expected = PM._stack([_as_surface(a), _as_surface(b)])[1]
+        self.assertTrue(np.array_equal(oriented, expected))
+
+    def test_clean_surface_is_untouched(self):
+        sphere = _sphere(1.0)
+        faces, stats = PM._orient_outward(*_as_surface(sphere))
+        self.assertTrue(np.array_equal(faces, sphere.faces))
+        self.assertEqual(stats, {"flipped": 0, "inverted_pieces": 0,
+                                 "conflicts": 0})
+
+    def test_nested_repair_works_whatever_the_corner_order(self):
+        inner, outer = _sphere(1.0, (0.15, 0, 0)), _sphere(1.1)
+        stats = {}
+        results = PM.push_apart_multi_repair(
+            [_scramble(inner, seed=3), _scramble(outer, invert=True, seed=4)],
+            step=0.02, max_displacement=0.3, stats=stats)
+        self.assertEqual(_crossings(results), 0)
+        for result in results:
+            self.assert_faces_out(result.vertices, result.faces)
+        self.assertGreater(stats["orientation"]["surface 0"]["flipped"], 0)
+        scene = o3d.t.geometry.RaycastingScene()
+        scene.add_triangles(
+            o3d.core.Tensor(results[1].vertices.astype(np.float32)),
+            o3d.core.Tensor(results[1].faces.astype(np.uint32)))
+        self.assertTrue(scene.compute_occupancy(o3d.core.Tensor(
+            results[0].vertices.astype(np.float32))).numpy().all())
+
+    def test_trim_fallback_works_with_inside_out_input(self):
+        # Too little room to push, so the trim (winding numbers) does the work.
+        inner, outer = _sphere(1.0, (0.4, 0, 0)), _sphere(1.1)
+        results = PM.push_apart_multi_repair(
+            [_scramble(inner, invert=True), _scramble(outer, seed=5)],
+            step=0.02, max_displacement=0.05, trim_pad=10)
+        self.assertEqual(_crossings(results), 0)
+
+
+
+class SidePushTests(unittest.TestCase):
+    """Each point on a crossing between two surfaces is pushed straight off
+    the other surface, toward its own side, instead of along its own normal
+    by the per-pair rule."""
+
+    def nested(self):
+        return [_sphere(1.0, (0.15, 0, 0)), _sphere(1.1)]
+
+    def test_inner_goes_in_outer_goes_out(self):
+        surfaces = [_as_surface(m) for m in self.nested()]
+        vertices, faces, labels, starts = PM._stack(surfaces)
+        pairs = PM._detect(vertices, faces)
+        sign = PM._outward_sign(vertices, faces)
+        inside = np.array([[True, True], [False, True]]) & ~np.eye(2, dtype=bool)
+        push, mask = PM._side_pushes(vertices, faces, labels, starts, pairs,
+                                     inside, sign)
+        points = np.unique(faces[pairs.ravel()].ravel())
+        self.assertTrue(mask[points].all())
+        # Both spheres' crossing points are near the outer sphere's wall on
+        # the +x side: inner ones must head toward the middle, outer ones away.
+        radial = np.einsum("ij,ij->i", push[points], vertices[points])
+        inner = points < starts[1]
+        self.assertTrue((radial[inner] < 0).all())
+        self.assertTrue((radial[~inner] > 0).all())
+
+    def test_push_clears_nested_crossings(self):
+        stats = {}
+        results = PM.push_apart_multi_repair(
+            self.nested(), step=0.02, max_displacement=0.3, stats=stats,
+            settle_walls=False, trim_leftovers=False, require_clean=False)
+        self.assertEqual(_crossings(results), 0)
+        self.assertGreater(stats["redirected"], 0)
+
+
+class SettleWallTests(unittest.TestCase):
+    """Walls sunk into each other along a stretch are moved back in one go
+    before the push."""
+
+    def test_settle_alone_clears_overlapping_spheres(self):
+        stats = {}
+        meshes = [_sphere(1.0), _sphere(1.0, (1.9, 0, 0))]
+        results = PM.push_apart_multi_repair(
+            meshes, step=0.02, max_displacement=0.3, stats=stats,
+            max_iters=1, trim_leftovers=False, require_clean=False)
+        self.assertEqual(_crossings(results), 0)
+        self.assertIn("settled", stats)
+
+    def test_settle_is_skipped_when_it_makes_things_worse(self):
+        real = PM._settle_walls
+
+        def harmful(vertices, *args, **kwargs):
+            move, counts = real(vertices, *args, **kwargs)
+            return move * 40.0, counts   # overshoot wildly
+
+        stats = {}
+        meshes = [_sphere(1.0), _sphere(1.0, (1.9, 0, 0))]
+        with unittest.mock.patch.object(PM, "_settle_walls", harmful):
+            PM.push_apart_multi_repair(
+                meshes, step=0.02, max_displacement=3.0, stats=stats,
+                max_iters=1, trim_leftovers=False, require_clean=False)
+        # Not used: the push started from the original surfaces.
+        self.assertEqual(sum(stats["start"].values()),
+                         sum(stats["after_push"].values()))
+
+
+class VolumeNestingTests(unittest.TestCase):
+    def test_nesting_goes_by_volume_not_surface_points(self):
+        # A box poking well out of a sphere, its end inside the sphere
+        # finely divided: most of its surface points are inside the sphere
+        # but most of its volume is not.
+        sphere = _as_surface(_sphere(1.0))
+        box = trimesh.creation.box(extents=(1.6, 0.6, 0.6))
+        box.apply_translation((1.2, 0, 0))
+        for _ in range(6):
+            end = np.nonzero(box.vertices[box.faces][:, :, 0].max(axis=1)
+                             < 0.41)[0]
+            box = box.subdivide(face_index=end)
+        surface = (np.asarray(box.vertices), np.asarray(box.faces))
+        occupancy = PM._nesting([surface, sphere])
+        self.assertFalse(occupancy[0, 1])
 
 
 if __name__ == "__main__":

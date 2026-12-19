@@ -36,6 +36,7 @@ import open3d as o3d
 import pymesh
 import trimesh
 from scipy import sparse
+from scipy.sparse import csgraph
 
 from .cut import _compute_median_edge_length, cut_repair
 
@@ -50,6 +51,96 @@ def _vertex_adjacency(faces, num_vertices):
         shape=(num_vertices, num_vertices))
     adjacency.data[:] = 1.0
     return adjacency
+
+
+# Makes every triangle face the same way, and that way out. Different programs
+# save triangles with different corner orders (clockwise or counter-
+# clockwise), and some exports mix both within one surface. The corner order
+# is what decides which way a triangle's normal points, so a mixed surface has
+# normals that disagree: at a point where they cancel, the push has no
+# direction, and the winding numbers trim.py uses come out wrong.
+#
+# Two neighboring triangles agree when they run along their shared edge in
+# opposite directions. Starting from one triangle per piece, each neighbor is
+# flipped if needed to agree with the one it was reached from. Then each piece
+# whose enclosed volume comes out negative is inside-out and is flipped whole.
+def _orient_outward(vertices, faces):
+    """Reorder triangle corners so every connected piece is wound
+    consistently with its normals pointing out.
+
+    Only the corner order changes; no point moves and no face is added or
+    removed. Edges shared by more than two faces are not used to decide.
+
+    Returns:
+        (faces, stats): the reoriented faces, and a dict with the number of
+        triangles whose corner order was reversed (`flipped`), how many
+        pieces had been saved mostly inside-out (`inverted_pieces`), and
+        edges that still disagree because the surface can't be oriented
+        there (`conflicts`).
+    """
+    faces = np.asarray(faces, dtype=np.int64)
+    num_faces = len(faces)
+    stats = {"flipped": 0, "inverted_pieces": 0, "conflicts": 0}
+    if num_faces == 0:
+        return faces.copy(), stats
+
+    # Every edge of every face, with the direction the face walks it.
+    a = faces.ravel()
+    b = faces[:, [1, 2, 0]].ravel()
+    owner = np.repeat(np.arange(num_faces), 3)
+    forward = a < b
+    key = np.minimum(a, b) * (faces.max() + 1) + np.maximum(a, b)
+    order = np.argsort(key, kind="stable")
+    key, owner, forward = key[order], owner[order], forward[order]
+    _, first, count = np.unique(key, return_index=True, return_counts=True)
+    shared = first[count == 2]
+    face_a, face_b = owner[shared], owner[shared + 1]
+    # 1 when the two faces walk the edge the same way, so one must flip.
+    must_differ = (forward[shared] == forward[shared + 1]).astype(np.int8)
+    keep = face_a != face_b
+    face_a, face_b, must_differ = face_a[keep], face_b[keep], must_differ[keep]
+
+    graph = sparse.coo_matrix(
+        (np.ones(len(face_a)), (face_a, face_b)),
+        shape=(num_faces, num_faces)).tocsr()
+    pieces, piece = csgraph.connected_components(graph, directed=False)
+    # Look-up of must_differ for a pair of faces (stored as 1 or 2 so a 0
+    # isn't dropped from the sparse matrix).
+    relation = sparse.coo_matrix(
+        (np.concatenate([must_differ, must_differ]) + 1,
+         (np.concatenate([face_a, face_b]), np.concatenate([face_b, face_a]))),
+        shape=(num_faces, num_faces)).tocsr()
+
+    flip = np.zeros(num_faces, dtype=bool)
+    roots = np.unique(piece, return_index=True)[1]
+    for root in roots:
+        visit, parent = csgraph.breadth_first_order(
+            graph, root, directed=False, return_predecessors=True)
+        children = visit[1:]
+        step = np.asarray(relation[parent[children], children]).ravel() == 2
+        # A face flips if its parent did, toggled when the two must differ.
+        # The visit order puts every parent before its children.
+        for node, toggle in zip(children.tolist(), step.tolist()):
+            flip[node] = flip[parent[node]] ^ toggle
+
+    # Whole pieces wound inside-out (negative volume) flip back.
+    oriented = np.where(flip[:, None], faces[:, [0, 2, 1]], faces)
+    v0, v1, v2 = (vertices[oriented[:, k]] for k in range(3))
+    volume = np.bincount(piece, weights=np.einsum(
+        "ij,ij->i", v0, np.cross(v1, v2)), minlength=pieces)
+    flip ^= (volume < 0)[piece]
+    stats["flipped"] = int(flip.sum())
+    # Pieces where most triangles had to turn were saved inside-out.
+    reversed_share = np.bincount(piece, weights=flip, minlength=pieces) \
+        / np.bincount(piece, minlength=pieces)
+    stats["inverted_pieces"] = int((reversed_share > 0.5).sum())
+    oriented = np.where(flip[:, None], faces[:, [0, 2, 1]], faces)
+
+    # Edges that still disagree: the surface can't be oriented there (for
+    # example a Mobius-like fold), so no choice of flips fixes them.
+    agree = flip[face_a] ^ flip[face_b]
+    stats["conflicts"] = int((agree != must_differ.astype(bool)).sum())
+    return oriented, stats
 
 
 # Works out which way is "out" of the brain for each piece of the mesh, so
