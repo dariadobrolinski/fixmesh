@@ -3,6 +3,8 @@
 Repair triangle surfaces that cross themselves or each other, without
 losing their shape.
 
+[Try the interactive viewer](https://dariadobrolinski.me/fixmesh/viewer/): drag between before and after.
+
 Head models for simulation are made of several closed surfaces, one per
 tissue (white matter, gray matter, CSF, bone, skin). Meshing tools such as
 TetGen need these surfaces to be clean: no surface may cross itself, and no
@@ -145,6 +147,8 @@ Scripts in `eval/` (run with the `pymesh_env` Python):
 | `split_smesh.py` | Split a TetGen `.smesh` into one STL per surface |
 
 ## Interactive viewer
+
+**Live: https://dariadobrolinski.me/fixmesh/viewer/**
 
 `viewer/` is a static web page (three.js) that compares meshes before and
 after repair. Drag the line to wipe between the two sides. It shows the whole
